@@ -168,23 +168,53 @@ def _handler_name(entry):
     return 'общий модуль не найден в базе'
 
 
-def _subscription_lines(entry, method_found=True):
-    """Строки подписки для паспорта: событие, обработчик, источники."""
+def _subscription_lines(entry, method_found=True, limit=0, offset=0, source=None):
+    """Строки подписки для паспорта: событие, обработчик, источники.
+
+    source — фильтр по объекту-источнику (подстрока пути): прямо отвечает,
+    входит ли конкретный объект в подписку. limit/offset — пагинация полного
+    списка источников (отзыв LLM 2026-11-30: список обрезался «8 из 90» без
+    возможности дочитать). Без limit — компактные первые 8 для паспорта.
+    """
     handler = _handler_name(entry)
     if entry['handler'] and entry['handler_method'] and not method_found:
         # подписка объявлена, а метода в модуле нет: правило не работает,
         # и это важнее, чем его отсутствие в списке вызовов
         handler += ' (метод не найден в модуле)'
-    total = len(entry['sources']) + entry['unresolved']
-    shown = entry['sources'][:8]
+    sources = entry['sources']
+    total = len(sources) + entry['unresolved']
+    head = [f'Событие: {entry["event"]}', f'Обработчик: {handler}']
+    if source:
+        sf = str(source).lower()
+        matched = [s for s in sources
+                   if sf in s.lower() or sf in ru_path(s).lower()]
+        if matched:
+            body = (f'Источники по фильтру «{source}» ({len(matched)} из {total}): '
+                    + ', '.join(ru_path(s) for s in matched))
+        else:
+            body = (f'«{source}» в подписку НЕ входит (среди {len(sources)} '
+                    f'распознанных источников из {total})')
+        if entry['unresolved']:
+            body += (f'; {entry["unresolved"]} из {total} не распознано '
+                     f'(фильтр по ним невозможен)')
+        return head + [body]
+    if limit > 0:
+        shown = sources[offset:offset + limit]
+        text = ', '.join(ru_path(s) for s in shown) or 'нет на этой странице'
+        body = f'Источники ({total}), страница offset={offset} ({len(shown)}): ' + text
+        if offset + limit < len(sources):
+            body += f'; следующая страница offset={offset + limit}'
+        if entry['unresolved']:
+            body += f'; {entry["unresolved"]} из {total} не распознано'
+        return head + [body]
+    shown = sources[:8]
     text = ', '.join(ru_path(s) for s in shown)
-    if len(entry['sources']) > len(shown):
-        text += f', … ещё {len(entry["sources"]) - len(shown)}'
+    if len(sources) > len(shown):
+        text += f', … ещё {len(sources) - len(shown)} (limit/offset — весь список)'
     if entry['unresolved']:
         text = ((text + '; ') if text else '') + \
             f'{entry["unresolved"]} из {total} не распознано'
-    return [f'Событие: {entry["event"]}', f'Обработчик: {handler}',
-            f'Источники ({total}): ' + (text or 'не указаны')]
+    return head + [f'Источники ({total}): ' + (text or 'не указаны')]
 
 
 def _source_subscriptions_line(entries):
@@ -1472,7 +1502,7 @@ class McpServer:
         out.append('… ' + page_note(total, offset, len(rows)))
         return '\n'.join(out)
 
-    def _subscription_card(self, q, path, db=None):
+    def _subscription_card(self, q, path, db=None, limit=0, offset=0, source=None):
         """Строки подписки на событие; [] — заголовок не распознан."""
         entry = self.event_index(db)['by_path'].get(path)
         if not entry:
@@ -1484,9 +1514,10 @@ class McpServer:
                       'JOIN meta_object o ON o.id=m.object_id '
                       'WHERE o.path=? AND LOWER(mt.name)=LOWER(?)',
                       (entry['handler'], entry['handler_method'])).fetchone()[0]
-        return _subscription_lines(entry, bool(found))
+        return _subscription_lines(entry, bool(found), limit, offset, source)
 
-    def object_card(self, path, db=None, sections=None, limit=0, offset=0):
+    def object_card(self, path, db=None, sections=None, limit=0, offset=0,
+                    source=None):
         path = self.resolve_path(path, db)
         q = self.conn(db).execute
         row = q('SELECT type, type_ru, name, comment, header_json '
@@ -1522,7 +1553,7 @@ class McpServer:
         # целевое пространство имён пакета XDTO
         out.extend(header_props.xdto_props(row[0], row[4]))
         if row[0] == 'EventSubscription':
-            out.extend(self._subscription_card(q, path, db))
+            out.extend(self._subscription_card(q, path, db, limit, offset, source))
         if row[0] == 'ExchangePlan':
             items = header_props.exchange_plan_content(row[0], row[4])
             if items:
@@ -1704,6 +1735,11 @@ class McpServer:
             parts = [n + (': ' + ru_type_str(t) if t else '') +
                      (' [ключевой]' if k else '') for n, t, k in pars]
             out.append(f'Параметры формы ({len(pars)}): ' + '; '.join(parts))
+        if not out:
+            out.append('Содержимое формы не извлечено: форма заимствована '
+                       'расширением (базовые реквизиты/команды/параметры '
+                       'наследуются и в расширении не хранятся) либо метаданные '
+                       'формы не разобраны.')
         return out
 
     @staticmethod
@@ -2065,10 +2101,12 @@ class McpServer:
                f'СКД: {result["summary"]["skd"]}',
                f'Только в {left_alias}: {result["summary"]["only_left"]}',
                f'Только в {right_alias}: {result["summary"]["only_right"]}',
-               f'Изменённых объектов: {result["summary"]["changed"]}',
+               f'Объекты с изменившимся количеством модулей: {result["summary"]["changed"]}',
+               '  (сводка считает только объекты с другим числом модулей; изменения',
+               '   тел методов/реквизитов без смены числа модулей — compare_object)',
                '']
         if result['changed_objects']:
-            out.append('Изменённые объекты (по количеству модулей):')
+            out.append('Объекты с изменившимся количеством модулей:')
             for obj in result['changed_objects']:
                 out.append(f'  {obj["path"]} ({obj["type_ru"]}): '
                            f'модулей {obj["modules_diff"]:+d}')
@@ -2078,7 +2116,7 @@ class McpServer:
                            f'{result["total_changed"]}; есть ещё {remaining} — '
                            f'следующий вызов с offset={result["offset"] + result["limit"]}')
         else:
-            out.append('Изменённых объектов не найдено')
+            out.append('Объектов с изменившимся количеством модулей не найдено')
         return '\n'.join(out)
 
     def object_tree(self, path='', depth=2, db=None):
@@ -4074,12 +4112,16 @@ class McpServer:
                 info['fts_conn'] = conns
             return conns
 
-    def _fts_filter(self, info, conn, text):
+    def _fts_filter(self, info, conn, text, fts_syntax=False):
         """Условие «тело содержит text» по FTS-индексу: (фрагмент SQL, параметры).
 
-        None — индекса нет, и вызывающий уходит на body_has. Игла оборачивается в
-        кавычки (phrase query), чтобы спецсимволы FTS5 не ломали запрос; trigram
-        ищет от трёх символов, поэтому более короткие иглы сюда не доходят.
+        None — индекса нет, и вызывающий уходит на body_has. По умолчанию игла
+        БУКВАЛЬНАЯ: оборачивается в кавычки (phrase query), а внутренние кавычки
+        удваиваются — иначе фрагмент вида '"Отбор.Услуга"' ломал запрос fts5
+        syntax error (отзыв LLM 2026-11-30). Спецсимволы FTS5 внутри фразы не
+        интерпретируются; trigram ищет от трёх символов, поэтому более короткие
+        иглы сюда не доходят. fts_syntax=True передаёт иглу как сырой FTS5-запрос
+        (операторы AND/OR/NEAR, префиксы и т.п.) — для продвинутого поиска.
 
         Шарды лежат в ОТДЕЛЬНЫХ файлах, и ATTACH не подходит: лимит
         SQLITE_MAX_ATTACHED (10 по умолчанию) считается на соединение, а в
@@ -4093,7 +4135,7 @@ class McpServer:
         handle) — инвариант «один вызов инструмента за раз» на сервер,
         поэтому имя таблицы не уникализируется на вызов или поток.
         """
-        needle = f'"{text}"'
+        needle = text if fts_syntax else '"' + text.replace('"', '""') + '"'
         table = info.get('fts')
         if table:
             return (f' AND mt.id IN (SELECT rowid FROM {table} WHERE {table} MATCH ?)',
@@ -4112,8 +4154,12 @@ class McpServer:
         return ' AND mt.id IN (SELECT id FROM temp._fts_hits)', []
 
     def find_methods(self, mask='', text='', path=None, limit=20, offset=0,
-                     scope='all', db=None):
+                     scope='all', db=None, fts_syntax=False):
         """Поиск методов: mask — имя/сигнатура/описание, text — подстрока в теле.
+
+        text по умолчанию БУКВАЛЬНЫЙ фрагмент (спецсимволы FTS не интерпретируются,
+        кавычки внутри иглы допустимы — отзыв LLM 2026-11-30). fts_syntax=True
+        включает синтаксис FTS5 (AND/OR/NEAR, префиксы) для продвинутого поиска.
 
         text отвечает на вопрос «где в коде это упоминается» — все обращения к
         объекту, все точки записи регистра, все вызовы общего модуля. По каждому
@@ -4145,7 +4191,7 @@ class McpServer:
         conn = self.conn(db)
         db_info = self.dbs[self._alias(db)]
         # trigram ищет от трёх символов, поэтому короткие иглы идут мимо индекса
-        fts_filter = self._fts_filter(db_info, conn, text) \
+        fts_filter = self._fts_filter(db_info, conn, text, fts_syntax=fts_syntax) \
             if text and len(text) >= 3 else None
         if text:
             if fts_filter:
@@ -4175,7 +4221,7 @@ class McpServer:
         # params, а во временную таблицу совпадений, и без неё ключ кэша совпал
         # бы у двух разных поисков; scope меняет условие — тоже часть ключа
         total = self.count_of(f'SELECT COUNT(*){tables}{cond}', params, db,
-                              extra=(text, scope))
+                              extra=(text, scope, fts_syntax))
         if not total:
             return f'в телах методов ничего не найдено: {text}' if text \
                 else 'ничего не найдено'
@@ -5292,10 +5338,14 @@ TOOLS = [
          'returns only the chosen parts (attrs, tabulars, enum, forms, props, '
          'api, predefined, subscriptions, modules, children, skd, xdto, refs; '
          'the header passport always prints); limit/offset paginate the fields '
-         'of each tabular section. For HTTP services the api section lists each '
-         'route (verb, URL template, handler) and the module methods NOT bound '
-         'to any route.',
+         'of each tabular section AND the source list of an EventSubscription '
+         '(so a long source list can be read fully). source=<object path '
+         "substring> filters a subscription's sources and states whether that "
+         'object is in the subscription. For HTTP services the api section lists '
+         'each route (verb, URL template, handler) and the module methods NOT '
+         'bound to any route.',
          _schema({'path': _STR, 'sections': _STR, 'limit': _INT, 'offset': _INT,
+                  'source': _STR,
                   'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.object_card),
     Tool('object_tree',
@@ -5477,13 +5527,18 @@ TOOLS = [
          "comments AND string literals — e.g. skip task-tracker links in "
          "comments), 'strings' = string literals only, 'no_comments' = code + "
          'strings. Body search is case-insensitive and scans '
-         'every method, so it takes seconds on a large base. Hits are paged: '
+         'every method, so it takes seconds on a large base. text is a LITERAL '
+         'fragment by default — FTS special characters and embedded quotes are '
+         "matched as-is (e.g. text='\"Отбор.Услуга\"' finds that string literal); "
+         'set fts_syntax=true to interpret text as a raw FTS5 query (AND/OR/NEAR, '
+         'prefixes). Hits are paged: '
          'the answer ends with the total count and the offset of the next '
          'page, so page through a broad search instead of raising limit.',
          _schema({'mask': _STR, 'text': _STR, 'path': _STR, 'limit': _LIMIT,
                   'offset': _OFFSET,
                   'scope': {'type': 'string',
                             'enum': ['all', 'code', 'strings', 'no_comments']},
+                  'fts_syntax': _BOOL,
                   'db': _DB, 'group': _GROUP}),
          McpServer.find_methods),
     Tool('skd_of',
@@ -5540,18 +5595,19 @@ TOOLS = [
          McpServer.check_query),
     Tool('check_syntax',
          'Check a 1C/BSL module with the built-in parser (no platform, no '
-         'Java). Pass text=<code> to validate a snippet or a whole module you '
-         'are about to give the user — ALWAYS do this before delivering BSL '
-         'code; or file_path=<local .bsl/.txt file> to check a file on disk '
-         '(only directories listed in syntax_check_dirs of '
-         '~/.confdb/config.json are readable — the error tells how to add '
-         'them); or pass path (+code_name, default "obj") to check an existing '
-         'module of the configuration (its full text is rebuilt from the '
-         'knowledge base). The answer starts with source identification: '
-         'label, line count and SHA-256 of the exact text checked. Syntax-only '
-         'checking of passed text or a local file needs NO knowledge base and '
-         'works regardless of its schema revision. By default checks SYNTAX '
-         'only (grammar): '
+         'Java). THREE distinct sources — pick the right one: '
+         '(1) text=<code> checks the code you pass (your current snippet or '
+         'module); (2) file_path=<local .bsl/.txt> checks your CURRENT working '
+         'file on disk — readable only from directories listed in '
+         'syntax_check_dirs of ~/.confdb/config.json (the error tells how to '
+         'add them); (3) path (+code_name, default "obj") checks the module '
+         'SNAPSHOT stored in the knowledge base — the configuration AS '
+         'EXTRACTED, NOT your working file (a freshly edited file is not in the '
+         'base until re-extracted). text and file_path need NO knowledge base '
+         'and work regardless of its schema revision; path reads the base. '
+         'The answer starts with source identification: '
+         'label, line count and SHA-256 of the exact text checked. By default '
+         'checks SYNTAX only (grammar): '
          'diagnostics as line:col [Code] message (ParseError, '
          'InvalidCharacterInFile, preprocessor #Если/#Область balance, '
          'unclosed strings/brackets); empty = correct. Add semantic=True for '
@@ -5567,8 +5623,25 @@ TOOLS = [
          'dynamic); names that resolve to nothing known (platform API, form '
          'attributes) are never flagged — that boundary is stated, not '
          'guessed.',
-         _schema({'path': _STR, 'code_name': _STR, 'text': _STR,
-                  'file_path': _STR, 'semantic': _BOOL,
+         _schema({'path': {'type': 'string',
+                           'description': 'Object path in the knowledge base; '
+                                          'checks the module snapshot AS '
+                                          'EXTRACTED (not your working file). '
+                                          'With code_name (default obj).'},
+                  'code_name': _STR,
+                  'text': {'type': 'string',
+                           'description': 'BSL code to check directly (your '
+                                          'current snippet/module); no '
+                                          'knowledge base needed.'},
+                  'file_path': {'type': 'string',
+                                'description': 'Local .bsl/.txt file (your '
+                                               'current working file). Readable '
+                                               'only from directories listed in '
+                                               'syntax_check_dirs of '
+                                               '~/.confdb/config.json; the error '
+                                               'explains how to add them. No '
+                                               'knowledge base needed.'},
+                  'semantic': _BOOL,
                   'db': _DB, 'group': _GROUP}),
          McpServer.check_syntax),
     Tool('syntax_search',

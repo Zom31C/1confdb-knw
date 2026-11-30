@@ -747,10 +747,17 @@ def _extract_form_elem(elem, resolver, parent_path=None):
 
 
 def _extract_form_events(header):
-    """События формы из cf-заголовка: блок [N, uuid, 'Обработчик', …].
+    """События/обработчики формы из cf-заголовка: блок [N, uuid, 'Имя', …].
 
-    Блок несёт N пар (uuid, имя-обработчика); имя события в cf не хранится,
-    поэтому event=None. Возвращает список (event, handler) без дублей.
+    Блок несёт N пар (uuid, имя) плюс хвостовые слоты. У заимствованных
+    расширением форм имя базового обработчика пустое ('""'), а обработчик
+    расширения лежит в хвосте блока (отзыв LLM 2026-11-30: раньше пустое имя
+    отбрасывало весь блок и привязки обработчиков не извлекались вовсе).
+    Собираем ВСЕ именованные слоты блока — и пары, и хвост: строка в кавычках,
+    непустая, без пробелов (uuid и числа-флаги в кавычки не завёрнуты).
+    Имя события в cf отдельно не хранится, поэтому event=None; у собственных
+    форм слот несёт имя события, у заимствованных — имя обработчика расширения
+    (суффикс Перед/После/Вместо в имени отражает тип привязки).
     """
     events = []
     seen = set()
@@ -759,21 +766,12 @@ def _extract_form_events(header):
         if isinstance(node, list):
             if node and isinstance(node[0], str) and node[0].isdigit():
                 n = int(node[0])
-                if 0 < n <= 60 and len(node) >= 1 + 2 * n:
-                    names, ok = [], True
-                    for i in range(n):
-                        u, nm = node[1 + 2 * i], node[2 + 2 * i]
-                        if isinstance(u, str) and RE_UUID.match(u) \
-                                and isinstance(nm, str) and nm.startswith('"'):
-                            nm = _unquote(nm)
-                            if nm and ' ' not in nm:
-                                names.append(nm)
-                                continue
-                        ok = False
-                        break
-                    if ok:
-                        for nm in names:
-                            if nm not in seen:
+                if 0 < n <= 60 and len(node) >= 1 + 2 * n \
+                        and isinstance(node[1], str) and RE_UUID.match(node[1]):
+                    for slot in node[1:]:
+                        if isinstance(slot, str) and slot.startswith('"'):
+                            nm = _unquote(slot)
+                            if nm and ' ' not in nm and nm not in seen:
                                 seen.add(nm)
                                 events.append((None, nm))
             for ch in node:

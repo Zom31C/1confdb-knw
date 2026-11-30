@@ -1263,3 +1263,24 @@ def test_extract_webservice_operations():
     header = {'header': [['1', ['4', '"http://ns"', ['core']], '1', opb]]}
     assert _extract_webservice_operations(header) == [('Ping', 'Ping', 'string', 0)]
     assert _extract_webservice_operations({}) == []
+
+
+def test_extract_form_events_borrowed_extension_layout():
+    """Заимствованная расширением форма: пустое имя базового обработчика не
+    отбрасывает блок, обработчик расширения из хвоста извлекается (отзыв LLM
+    2026-11-30)."""
+    from confdb.db.writer import _extract_form_events
+    # N=1: базовый обработчик пуст ('""'), обработчик расширения в хвосте
+    block = ['1', '9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b', '""', '1', '0',
+             '9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b', '0', '2',
+             '"Б24_КП_ПриСозданииНаСервереПосле"', '1']
+    evs = _extract_form_events({'form': [block]})
+    assert (None, 'Б24_КП_ПриСозданииНаСервереПосле') in evs
+    # N=4 с пустым первым именем: остальные события не теряются
+    block4 = ['4', '390d5e4b-e732-4c88-8748-9e211a416984', '""',
+              '3ccc650e-f631-4cae-8e33-3eaac610b5f9', '"ПриОткрытии"',
+              '9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b', '"ПриСозданииНаСервере"',
+              'bf0ac0e1-bcbb-4dfe-8fc4-0b1923b461a6', '"ПередЗаписьюНаСервере"',
+              '1', '0']
+    names = {h for _e, h in _extract_form_events({'form': [block4]})}
+    assert {'ПриОткрытии', 'ПриСозданииНаСервере', 'ПередЗаписьюНаСервере'} <= names

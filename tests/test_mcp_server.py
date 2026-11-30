@@ -3282,3 +3282,54 @@ def test_pidfile_written_and_removed(tmp_path):
         server.close_db()
 
 
+# ---------- замечания LLM 2026-11-30 (поиск/подписки/сводка/check_syntax) ----------
+
+def test_find_methods_literal_quotes_and_dot(tmp_path_factory):
+    """Буквальный фрагмент с кавычками и точкой не ломает FTS5 (отзыв 2026-11-30)."""
+    from confdb.db.writer import build_fts_index
+    server, db = _server_no_fts(tmp_path_factory)
+    server.close_db()
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE method SET body = body || char(10) || 'Стр = \"Отбор.Услуга\";'")
+    conn.commit()
+    conn.close()
+    build_fts_index(db, workers=2)
+    server = McpServer(db)
+    out = _call_ok(server, 'find_methods', text='"Отбор.Услуга"')
+    assert 'Отбор.Услуга' in out
+    server.close_db()
+
+
+def test_object_card_subscription_source_filter_and_page(tmp_path_factory):
+    """Фильтр источников подписки отвечает о вхождении объекта; limit листает."""
+    server = _server(tmp_path_factory)
+    p = 'Подписка на событие.ПодпискаТест'
+    hit = _call_ok(server, 'object_card', path=p, source='ТипТест')
+    assert 'ТипТест' in hit and 'НЕ входит' not in hit
+    miss = _call_ok(server, 'object_card', path=p, source='Документ.НетТакого')
+    assert 'НЕ входит' in miss
+    page = _call_ok(server, 'object_card', path=p, limit=1)
+    assert 'страница offset=' in page
+
+
+def test_config_diff_summary_label_module_count(tmp_path_factory):
+    """Сводка config_diff честно называет счётчик (отзыв 2026-11-30)."""
+    main_db, ext_db = _two_dbs(tmp_path_factory)
+    server = McpServer([main_db, ext_db])
+    out = _call_ok(server, 'config_diff', db_left='основная', db_right='расширение')
+    assert 'Объекты с изменившимся количеством модулей' in out
+    assert 'Изменённых объектов:' not in out
+    server.close_db()
+
+
+def test_check_syntax_schema_documents_scenarios(tmp_path_factory):
+    """file_path описывает syntax_check_dirs; path — снимок из базы (отзыв 2026-11-30)."""
+    server = _server(tmp_path_factory)
+    resp = server.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
+    tool = next(t for t in resp['result']['tools'] if t['name'] == 'check_syntax')
+    props = tool['inputSchema']['properties']
+    assert 'syntax_check_dirs' in props['file_path'].get('description', '')
+    assert 'AS EXTRACTED' in tool['description']
+    server.close_db()
+
+
