@@ -1480,10 +1480,15 @@ class McpServer:
         # имена в 1С пишутся Слитно, а маски часто приходят с пробелами
         # и в другой раскладке регистра
         like_ns = f'%{mask.replace(" ", "").lower()}%'
+        # русский точечный путь ('Документ.АвансовыйОтчет') — та же форма, что
+        # принимает object_card/resolve_path; ищем и по ней (type_ru.имя),
+        # иначе маска из карточки не находила объект (отзыв LLM 2026-11-30)
         where = ('(name LIKE ? OR path LIKE ? '
                  "OR lower_ru(REPLACE(name, ' ', '')) LIKE ? "
-                 "OR lower_ru(REPLACE(path, ' ', '')) LIKE ?)")
-        params = [like, like, like_ns, like_ns]
+                 "OR lower_ru(REPLACE(path, ' ', '')) LIKE ? "
+                 "OR (type_ru || '.' || name) LIKE ? "
+                 "OR lower_ru(type_ru || '.' || REPLACE(name, ' ', '')) LIKE ?)")
+        params = [like, like, like_ns, like_ns, like, like_ns]
         if type:
             where += ' AND (type = ? OR type_ru = ?)'
             params += [type, type]
@@ -1581,9 +1586,21 @@ class McpServer:
                 if not attrs:
                     out.append('Реквизиты: нет')
             else:
-                out.append('Реквизиты: ' + ('; '.join(
-                    f'{n}: {ru_type_str(t) or "тип не извлечён"}' for n, t in attrs)
-                    if attrs else 'нет'))
+                if not attrs and row[0].endswith('Form'):
+                    # у формы реквизиты живут в form_attribute (раздел forms),
+                    # а не в meta_attribute; «нет» вводило в заблуждение
+                    nfa = q('SELECT COUNT(*) FROM form_attribute '
+                            'WHERE form_id=?', (oid,)).fetchone()[0]
+                    if nfa:
+                        out.append(f'Реквизиты формы ({nfa}) — в разделе forms')
+                    else:
+                        out.append('Реквизиты формы не извлечены (форма '
+                                   'заимствована расширением — базовые реквизиты '
+                                   'наследуются) либо отсутствуют')
+                else:
+                    out.append('Реквизиты: ' + ('; '.join(
+                        f'{n}: {ru_type_str(t) or "тип не извлечён"}' for n, t in attrs)
+                        if attrs else 'нет'))
         tabs = q('SELECT t.name, a.name, a.type_str FROM meta_tabular t '
                  'LEFT JOIN meta_attribute a ON a.object_id=t.object_id '
                  'AND a.tabular=t.name WHERE t.object_id=? '

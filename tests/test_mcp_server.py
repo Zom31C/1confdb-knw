@@ -3333,3 +3333,14 @@ def test_check_syntax_schema_documents_scenarios(tmp_path_factory):
     server.close_db()
 
 
+def test_find_objects_russian_dotted_mask(tmp_path_factory):
+    """find_objects принимает русский точечный путь, как object_card (отзыв 2026-11-30)."""
+    server = _server(tmp_path_factory)
+    out = _call_ok(server, 'find_objects', mask='Справочник.Справочник1')
+    assert 'Справочник1' in out
+    # и английскую слэш-форму тоже
+    out2 = _call_ok(server, 'find_objects', mask='Catalog/Справочник1')
+    assert 'Справочник1' in out2
+    server.close_db()
+
+

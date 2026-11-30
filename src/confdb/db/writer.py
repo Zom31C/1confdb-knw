@@ -2813,6 +2813,12 @@ def _write_db_impl(dump_dir, db_path, *, source_file=None, source_sha256=None,
         granules = granule_fingerprints(dump_dir, tree, rel_by_dir)
         conn.executemany(INSERT_SQL['cf_granule'], sorted(granules.items()))
         conn.commit()
+        # WAL: инкрементальное обновление (update_cf) работает при подключённом
+        # read-only MCP-сервере — писатель и читатели не блокируют друг друга.
+        # Переключить режим при живом сервере нельзя (нужен эксклюзивный доступ),
+        # поэтому база становится WAL сразу при сборке, пока её никто не держит.
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     except Exception:
         conn.rollback()
         raise

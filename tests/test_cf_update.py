@@ -245,3 +245,27 @@ def test_cf_db_state_guards(tmp_path):
     conn.close()
     assert cf_update._cf_db_state(db)[1] is False
     assert cf_update._cf_db_state(str(tmp_path / 'нет.sqlite')) == (None, False)
+
+
+def test_update_cf_live_server_wal(built):
+    """Инкремент при живом сервере: база WAL (write_db), читающая транзакция
+    сервера не блокирует писателя (отзыв 2026-11-30: database is locked)."""
+    from confdb.mcp_server import McpServer
+    tree, db = built
+    assert sqlite3.connect(db).execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+    # форсируем переустановку гранул
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE cf_granule SET sha256='stale'")
+    conn.commit()
+    conn.close()
+    server = McpServer(db)
+    sc = server.conn()
+    sc.execute('BEGIN')                       # активный запрос LLM держит замок
+    sc.execute('SELECT COUNT(*) FROM meta_object').fetchone()
+    try:
+        stats = cf_update.update_cf_tree(
+            str(tree), db, source_file='Тест.cf', source_sha256='bbb',
+            rebuild_fts=False, log=lambda *a: None)
+        assert stats['changed_granules']      # переустановлено, а не locked
+    finally:
+        server.close_all()

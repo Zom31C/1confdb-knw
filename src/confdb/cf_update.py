@@ -291,8 +291,16 @@ def _update_cf_tree_impl(tree_dir, db_path, *, source_file, source_sha256,
         conn.execute('PRAGMA foreign_keys=ON')
         conn.execute('PRAGMA busy_timeout=60000')
         conn.execute('PRAGMA synchronous=NORMAL')
-        # WAL: читатели живого MCP-сервера не блокируют писателя и наоборот
-        conn.execute('PRAGMA journal_mode=WAL')
+        # WAL: читатели живого MCP-сервера не блокируют писателя и наоборот.
+        # Новые базы уже WAL (write_db ставит режим при сборке). Старую
+        # rollback-базу при живом сервере переключить нельзя (нужен эксклюзивный
+        # доступ) — не падаем: пишем в текущем режиме, busy_timeout ждёт
+        # коротких читателей сервера; переизвлечение сделает базу WAL.
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+        except sqlite3.OperationalError:
+            log('база не в WAL, переключить при живом сервере нельзя — '
+                'обновление в текущем режиме (переизвлечение сделает базу WAL)')
         stored = dict(conn.execute('SELECT path, sha256 FROM cf_granule'))
         dirty = {g for g, s in fingerprints.items() if stored.get(g) != s}
         dirty |= {g for g in stored if g not in fingerprints}
