@@ -11,8 +11,9 @@ import os
 import sys
 import threading
 import time
+from contextvars import ContextVar
 
-CURRENT = None
+_CURRENT = ContextVar('progress', default=None)
 
 
 class Progress:
@@ -98,9 +99,9 @@ def start(title, total=0, shared=None):
 
     :param shared: multiprocessing.Value для многопроцессного режима
     """
-    global CURRENT
-    CURRENT = Progress(title, total, shared=shared)
-    return CURRENT
+    current = Progress(title, total, shared=shared)
+    _CURRENT.set(current)
+    return current
 
 
 def attach_shared(shared):
@@ -109,13 +110,12 @@ def attach_shared(shared):
     shared=None — индикатор не рисуется, поэтому учёт в дочернем процессе не нужен
     вовсе: note_read не платит ни os.path.getsize, ни захватом межпроцессного лока.
     """
-    global CURRENT
-    CURRENT = Progress('', 0, enabled=False, shared=shared) if shared is not None else None
+    _CURRENT.set(Progress('', 0, enabled=False, shared=shared) if shared is not None else None)
 
 
 def note_read(path):
     """Учитывает прочитанный файл в активном индикаторе."""
-    current = CURRENT
+    current = _CURRENT.get()
     if current is None or not current.counting:
         return
     try:
@@ -125,7 +125,7 @@ def note_read(path):
 
 
 def finish():
-    global CURRENT
-    if CURRENT is not None:
-        CURRENT.finish()
-        CURRENT = None
+    current = _CURRENT.get()
+    if current is not None:
+        _CURRENT.set(None)
+        current.finish()

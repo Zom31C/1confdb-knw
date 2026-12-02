@@ -567,15 +567,19 @@ def _delete_granule(conn, granule, affected_roles, source_id=None):
         это структурное изменение: составы подсистем/общих реквизитов и
         перелинковка ссылок могут затрагивать другие объекты).
     """
+    where = 'SELECT id FROM meta_object WHERE '
+    source = ()
     if source_id is not None:
-        rows = conn.execute(
-            'SELECT id FROM meta_object WHERE source_id=?'
-            " AND (path=? OR path LIKE ? || '/%')",
-            (source_id, granule, granule)).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT id FROM meta_object WHERE path=? OR path LIKE ? || '/%'",
-            (granule, granule)).fetchall()
+        where += 'source_id=? AND '
+        source = (source_id,)
+    query = where + 'path=?'
+    params = source + (granule,)
+    if granule:
+        # Диапазон по границе разделителя: индекс (source_id, path) обслуживает
+        # обе части, а символы в имени гранулы сравниваются буквально.
+        query += ' UNION ALL ' + where + 'path>=? AND path<?'
+        params += source + (granule + '/', granule + '0')
+    rows = conn.execute(query, params).fetchall()
     ids = [r[0] for r in rows]
     if not ids:
         return False
@@ -590,6 +594,7 @@ def _delete_granule(conn, granule, affected_roles, source_id=None):
         for (rid,) in conn.execute(sql, ids):
             affected_roles.add(rid)
     conn.execute(f'DELETE FROM meta_object WHERE id IN ({marks})', ids)
+    return True
 
 
 def _update_root(conn, builder, root_obj, log):

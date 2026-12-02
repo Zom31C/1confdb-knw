@@ -877,7 +877,7 @@ def build_db(dump_dir, db_path, *, workers=1, build_fts=True,
         cur = conn.execute(
             W.INSERT_SQL['source'],
             (dump_dir, datetime.now().isoformat(timespec='seconds'),
-             None, None, _extractor_version()))
+             None, None, _extractor_version(), 0))
         source_id = cur.lastrowid
 
         builder = Builder(dump_dir, conn, source_id, workers=workers,

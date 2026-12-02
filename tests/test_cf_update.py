@@ -84,6 +84,75 @@ def test_update_nochange_skips(built):
         conn.close()
 
 
+def test_update_root_preserves_clean_objects(built):
+    tree, db = built
+    conn = _conn(db)
+    try:
+        clean = conn.execute("SELECT id, path FROM meta_object WHERE path<>'' ORDER BY id").fetchall()
+        grants = conn.execute('SELECT COUNT(*) FROM role_right').fetchone()[0]
+        main = tree / 'Configuration.json'
+        header = json.loads(main.read_text(encoding='utf-8-sig'))
+        header['comment'] = 'Обновлённый заголовок конфигурации'
+        main.write_text(json.dumps(header, ensure_ascii=False), encoding='utf-8')
+        assert _update(tree, db)['changed_granules'] == ['']
+        assert conn.execute("SELECT id, path FROM meta_object WHERE path<>'' ORDER BY id").fetchall() == clean
+        assert conn.execute("SELECT count(*) FROM meta_object WHERE parent_id IS NULL").fetchone()[0] == 1
+        assert conn.execute('SELECT COUNT(*) FROM role_right').fetchone()[0] == grants
+        assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+    finally:
+        conn.close()
+
+
+def test_update_batches_bsl_and_adds_fk_indexes(built, monkeypatch):
+    from confdb.db import writer
+    tree, db = built
+    real_parse = writer.parse_bsl_modules
+    batches = []
+
+    def parse(paths, workers):
+        batches.append(paths)
+        return real_parse(paths, workers=1)
+
+    monkeypatch.setattr(writer, 'parse_bsl_modules', parse)
+    conn = _conn(db)
+    try:
+        conn.execute('DROP INDEX ix_role_right_tabular')
+        for path in (tree / 'Catalog' / 'Справочник1' / 'Catalog.obj.bsl',
+                     tree / 'CommonModule' / 'ОбщийМодуль1' / 'CommonModule.obj.bsl'):
+            with path.open('a', encoding='utf-8') as file:
+                file.write('\n// правка\n')
+        stats = _update(tree, db, workers=4)
+        assert len(stats['changed_granules']) == 2
+        assert len(batches) == 1 and len(batches[0]) >= 2
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name='ix_role_right_tabular'").fetchone()
+    finally:
+        conn.close()
+
+
+def test_auxiliary_zip_has_stable_fingerprint(tmp_path):
+    from confdb.v8.decoder import _archive_auxiliary_container
+    source = tmp_path / 'container-zero'
+    source.mkdir()
+    data = source / 'version'
+    data.write_bytes(b'configuration')
+    first = tmp_path / 'first.zip'
+    second = tmp_path / 'second.zip'
+    _archive_auxiliary_container(str(source), str(first))
+    os.utime(data, (1_700_000_000, 1_700_000_000))
+    _archive_auxiliary_container(str(source), str(second))
+    assert first.read_bytes() == second.read_bytes()
+
+
+def test_update_rebuilds_fts_when_only_module_is_removed(built, monkeypatch):
+    tree, db = built
+    calls = []
+    monkeypatch.setattr('confdb.db.writer.build_fts_index', lambda db_path, workers: calls.append(db_path))
+    (tree / 'CommonModule' / 'ОбщийМодуль1' / 'CommonModule.obj.bsl').unlink()
+    stats = _update(tree, db, rebuild_fts=None)
+    assert stats['modules'] == 0
+    assert calls == [db]
+
+
 def test_update_module_change_partial(built):
     tree, db = built
     conn = _conn(db)

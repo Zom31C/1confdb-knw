@@ -19,6 +19,8 @@ import os
 import shutil
 import sys
 from datetime import datetime
+from threading import local
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from . import helper
 from . import progress
@@ -34,26 +36,23 @@ available_types = {
 }
 
 # счётчик пропущенных объектов (общий для пула процессов)
-_ERR_COUNT = None
+_ERRORS = local()
 
 
 def _err_counter():
-    global _ERR_COUNT
-    if _ERR_COUNT is None:
+    if getattr(_ERRORS, 'count', None) is None:
         import multiprocessing
-        _ERR_COUNT = multiprocessing.get_context('spawn').Value('I', 0)
-    return _ERR_COUNT
+        _ERRORS.count = multiprocessing.get_context('spawn').Value('I', 0)
+    return _ERRORS.count
 
 
 def _reset_err_counter():
-    global _ERR_COUNT
-    _ERR_COUNT = None
+    _ERRORS.count = None
 
 
 def _worker_init(shared, err_count):
     """Инициализатор дочернего процесса пула: прогресс + счётчик ошибок."""
-    global _ERR_COUNT
-    _ERR_COUNT = err_count
+    _ERRORS.count = err_count
     progress.attach_shared(shared)
 
 
@@ -165,6 +164,7 @@ class Decoder:
     @classmethod
     def decode(cls, src_dir, dest_dir, *, pool=None, options=None, workers=1):
         begin = datetime.now()
+        options = dict(options or {})
         print(f'{"Разбираем объект":30}')
         # обход всего дерева стадии 1 нужен только проценту индикатора: когда он не
         # рисуется (пайп, редирект), это десятки тысяч os.path.getsize впустую
@@ -187,34 +187,40 @@ class Decoder:
             own_pool = True
         else:
             progress.start('Декодируем метаданные', total)
+        stream_token = None
         try:
             decoder = cls.detect_version(src_dir, options=options)
-            if options and options.get('stream_sink'):
-                helper.stream_begin(options['stream_root'], options['stream_sink'])
+            if options.get('stream_sink'):
+                stream_token = helper.stream_begin(options['stream_root'], options['stream_sink'])
             helper.clear_dir(dest_dir)
             tasks = decoder.decode(src_dir, dest_dir)  # возвращает список вложенных объектов MetaDataObject
             while tasks:  # рекурсивно декодируем вложенные объекты MetaDataObject
                 tasks = helper.run_in_pool(cls.decode_include, tasks, pool,
                                            need_result=True)
         finally:
-            if own_pool:
-                pool.close()
-                pool.join()
-            progress.finish()
-            # поток заголовков должен попасть на диск до того, как его прочитает
-            # запись БД: в рабочих процессах его закрывает atexit, здесь — свой
-            helper.sink_close()
-            helper.payload_close()
+            if stream_token is not None:
+                helper.stream_end(stream_token)
+            try:
+                if own_pool:
+                    pool.close()
+                    pool.join()
+            finally:
+                progress.finish()
+                # Рабочие процессы закрывают свои потоки через atexit.
+                helper.sink_close()
+                helper.payload_close()
         if err_count.value:
             print(f'ВНИМАНИЕ: пропущено объектов с ошибками декодирования: '
                   f'{err_count.value} — дамп и база неполные.')
         print(f'{"Разбор объекта закончен":30}: {datetime.now() - begin}')
+        return err_count.value
 
     @classmethod
     def decode_include(cls, params):
         include_type, (obj_uuid, src_dir, dest_dir, new_dest_path, parent_container_uuid, options) = params
-        if options and options.get('stream_sink'):
-            helper.stream_begin(options['stream_root'], options['stream_sink'])
+        stream_token = None
+        if options and options.get('stream_sink') and not helper.stream_active():
+            stream_token = helper.stream_begin(options['stream_root'], options['stream_sink'])
         try:
             handler = helper.get_class_metadata_object(include_type)
             tasks = handler.decode(obj_uuid, src_dir, dest_dir, new_dest_path, options,
@@ -234,6 +240,27 @@ class Decoder:
                 _skip_error(ExtException(parent=err), include_type)
                 return []
             raise ExtException(parent=err, action=f'{cls.__name__}.decode_include')
+        finally:
+            if stream_token is not None:
+                helper.stream_end(stream_token)
+
+
+def _archive_auxiliary_container(src_dir, path):
+    """Создаёт dummy.zip с порядком и датами записей, независимыми от распаковки."""
+    os.makedirs(helper.long_path(os.path.dirname(path)), exist_ok=True)
+    with ZipFile(helper.long_path(path), 'w') as archive:
+        for dirpath, dirs, names in os.walk(helper.long_path(src_dir)):
+            dirs.sort()
+            rel = os.path.relpath(dirpath, helper.long_path(src_dir)).replace(os.sep, '/')
+            if rel != '.':
+                archive.writestr(ZipInfo(rel + '/'), b'')
+            for name in sorted(names):
+                full = os.path.join(dirpath, name)
+                entry = ZipInfo(name if rel == '.' else f'{rel}/{name}')
+                entry.file_size = os.stat(full).st_size
+                entry.compress_type = ZIP_DEFLATED
+                with open(full, 'rb') as src, archive.open(entry, 'w') as dest:
+                    shutil.copyfileobj(src, dest)
 
 
 def decode(src_dir, dest_dir, *, pool=None, options=None, workers=1):
@@ -243,13 +270,17 @@ def decode(src_dir, dest_dir, *, pool=None, options=None, workers=1):
         raise NotImplementedError(f'Количество контейнеров {containers_count}')
 
     _src_dir = os.path.join(src_dir, containers[-1])
-    Decoder.decode(_src_dir, dest_dir, pool=pool, options=options, workers=workers)
+    skipped = Decoder.decode(_src_dir, dest_dir, pool=pool, options=options, workers=workers)
     if containers_count == 2:
-        dummy_base = os.path.join(dest_dir, 'dummy')
-        shutil.make_archive(dummy_base, 'zip', os.path.join(src_dir, '0'))
-        if helper.stream_active():
-            dummy_zip = dummy_base + '.zip'
-            with open(helper.long_path(dummy_zip), 'rb') as file:
-                helper._stream_put(dest_dir, 'dummy.zip', file.read())
-            os.remove(helper.long_path(dummy_zip))
-            helper.payload_close()
+        dummy_zip = os.path.join(dest_dir, 'dummy.zip')
+        _archive_auxiliary_container(os.path.join(src_dir, '0'), dummy_zip)
+        if options and options.get('stream_sink'):
+            token = helper.stream_begin(options['stream_root'], options['stream_sink'])
+            try:
+                with open(helper.long_path(dummy_zip), 'rb') as file:
+                    helper._stream_put(dest_dir, 'dummy.zip', file.read())
+                os.remove(helper.long_path(dummy_zip))
+            finally:
+                helper.stream_end(token)
+                helper.payload_close()
+    return skipped

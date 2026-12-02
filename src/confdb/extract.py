@@ -38,7 +38,7 @@ def file_sha256(path, chunk=HASH_CHUNK):
 
 
 def source_info(db_path):
-    """Что записано в `source` готовой базы: file, created, file_sha256, file_size.
+    """Сведения об исходнике, о пропусках при сборке и о ревизии готовой базы.
 
     :param db_path: путь к базе знаний (может отсутствовать)
     :return: словарь либо None — файла нет, это не база знаний confdb или строки
@@ -59,8 +59,9 @@ def source_info(db_path):
         cols = {row[1] for row in conn.execute('PRAGMA table_info(source)')}
         if 'file' not in cols:
             return None
+        schema_revision = conn.execute('PRAGMA user_version').fetchone()[0]
         names = [c for c in ('file', 'created', 'file_sha256', 'file_size',
-                             'root_name', 'root_type', 'extractor_version')
+                             'root_name', 'root_type', 'extractor_version', 'skipped_objects')
                  if c in cols]
         row = conn.execute(
             f'SELECT {", ".join(names)} FROM source ORDER BY id LIMIT 1'
@@ -72,11 +73,13 @@ def source_info(db_path):
     if not row:
         return None
     info = dict(zip(names, row))
+    info['schema_revision'] = schema_revision
     info.setdefault('file_sha256', None)
     info.setdefault('file_size', None)
     info.setdefault('root_name', None)
     info.setdefault('root_type', None)
     info.setdefault('extractor_version', None)
+    info.setdefault('skipped_objects', 0)
     return info
 
 
@@ -106,6 +109,13 @@ def check_same_source(src_file, db_path, force=False, log=print):
     if force:
         log('Отпечаток совпал с уже собранной базой, но задано принудительное '
             'извлечение — пересобираю.')
+        return sha256, False
+    if stored['skipped_objects']:
+        log(f'В базе пропущено объектов: {stored["skipped_objects"]}. Нужна пересборка.')
+        return sha256, False
+    from .db.writer import SCHEMA_VERSION
+    if stored['schema_revision'] and stored['schema_revision'] != SCHEMA_VERSION:
+        log(f'База ревизии схемы {stored["schema_revision"]}, нужна ревизия {SCHEMA_VERSION}.')
         return sha256, False
     log(f'Извлечение не требуется: {db_path} уже собрана из этого же файла.')
     log(f'SHA-256 {sha256} совпал; база собрана {stored.get("created")} '
@@ -174,23 +184,32 @@ def make_temp_dir(target=None):
         return tempfile.mkdtemp(prefix='confdb_')
 
 
+def unpack_stage1(src_file, temp_dir, *, keep_raw=False):
+    """Готовит распакованные файлы для декодера метаданных."""
+    stage1 = os.path.join(temp_dir, 'decode_stage_1')
+    if keep_raw:
+        stage0 = os.path.join(temp_dir, 'decode_stage_0')
+        print(f'Стадия 0: читаем контейнеры {src_file}')
+        container_reader.extract(src_file, stage0, deflate=False, recursive=False)
+        print('Стадия 1: разжимаем файлы контейнеров')
+        container_reader.decompress_and_extract(stage0, stage1)
+    else:
+        print(f'Стадии 0–1: читаем и разжимаем контейнеры {src_file}')
+        container_reader.unpack(src_file, stage1)
+    return stage1
+
+
 def decode_tree(src_file, temp_dir, options=None, workers=1, dump_dir=None,
-                headers_dir=None):
+                headers_dir=None, *, keep_raw=False, stats=None):
     """Стадии 0/1/3: контейнеры → inflate → декодированное дерево stage 3.
 
-    Общая часть полного извлечения (`extract`) и инкрементального обновления
-    базы прямо из cf (`cf_update`): возвращает каталог stage 3. С headers_dir
+    Возвращает каталог стадии 3. С headers_dir
     заголовки объектов уходят потоком (helper.sink_put), минуя файлы
     <Класс>.json дампа; без него дерево полное (заголовки в JSON-файлах).
     """
     if options is None:
         options = {}
-    stage0 = os.path.join(temp_dir, 'decode_stage_0')
-    stage1 = os.path.join(temp_dir, 'decode_stage_1')
-    print(f'Стадия 0: читаем контейнеры {src_file}')
-    container_reader.extract(src_file, stage0, deflate=False, recursive=False)
-    print('Стадия 1: разжимаем файлы контейнеров')
-    container_reader.decompress_and_extract(stage0, stage1)
+    stage1 = unpack_stage1(src_file, temp_dir, keep_raw=keep_raw)
     if dump_dir:
         dump_dir = os.path.abspath(dump_dir)
         stage3 = dump_dir
@@ -202,29 +221,24 @@ def decode_tree(src_file, temp_dir, options=None, workers=1, dump_dir=None,
         decode_options['header_sink'] = headers_dir
         decode_options['dump_headers'] = bool(dump_dir)
     print(f'Стадия 3: декодируем метаданные в {stage3}')
-    v8_decoder.decode(stage1, stage3, options=decode_options, workers=workers)
+    skipped = v8_decoder.decode(stage1, stage3, options=decode_options, workers=workers)
+    if stats is not None:
+        stats['skipped_objects'] = skipped
     return stage3
 
 
-def decode_tree_stream(src_file, temp_dir, options=None, workers=1):
+def decode_tree_stream(src_file, temp_dir, options=None, workers=1, *, keep_raw=False, stats=None):
     """Стадии 0/1 + декодирование сразу в виртуальное дерево (без диска стадии 3).
 
     Возвращает (virtual_root, payload_dir, headers_dir): файлы декодера
     перехватываются на уровне I/O и пишутся потоком payload-<pid>.pkl (v8/helper),
     запись БД читает их как дерево {rel-путь: байты}; заголовки дополнительно идут
     быстрым потоком headers_dir. Дисковое дерево стадии 3 не создаётся — экономия
-    записи, обратного чтения и очистки. Для полной сборки БД; cf-инкремент и дамп
-    используют decode_tree с дисковым деревом.
+    записи, обратного чтения и очистки. Используется для полной сборки и cf-инкремента.
     """
-    from .v8 import helper
     if options is None:
         options = {}
-    stage0 = os.path.join(temp_dir, 'decode_stage_0')
-    stage1 = os.path.join(temp_dir, 'decode_stage_1')
-    print(f'Стадия 0: читаем контейнеры {src_file}')
-    container_reader.extract(src_file, stage0, deflate=False, recursive=False)
-    print('Стадия 1: разжимаем файлы контейнеров')
-    container_reader.decompress_and_extract(stage0, stage1)
+    stage1 = unpack_stage1(src_file, temp_dir, keep_raw=keep_raw)
     virtual_root = os.path.join(temp_dir, 'decode_stage_3')
     payload_dir = os.path.join(temp_dir, 'payload')
     headers_dir = os.path.join(temp_dir, 'headers')
@@ -236,8 +250,9 @@ def decode_tree_stream(src_file, temp_dir, options=None, workers=1):
     # (отпечатки гранул cf_granule считают все файлы, включая заголовки)
     decode_options['dump_headers'] = True
     print('Стадия 3: декодируем метаданные в поток (без диска)')
-    v8_decoder.decode(stage1, virtual_root, options=decode_options, workers=workers)
-    helper.stream_end()
+    skipped = v8_decoder.decode(stage1, virtual_root, options=decode_options, workers=workers)
+    if stats is not None:
+        stats['skipped_objects'] = skipped
     return virtual_root, payload_dir, headers_dir
 
 
@@ -248,7 +263,7 @@ def extract(src_file, *, db_path=None, dump_dir=None, temp_dir=None, keep_temp=F
     :param src_file: путь к .cf/.cfe/.epf
     :param db_path: путь к целевой базе SQLite (None — не писать БД)
     :param dump_dir: каталог для распакованного дерева (стадия 3); None — не сохранять
-    :param temp_dir: рабочий каталог для стадий 0-1; None — на томе базы или дампа
+    :param temp_dir: родитель рабочего каталога; None — на томе базы или дампа
         (`make_temp_dir`), а при его недоступности — временный каталог ОС
     :param keep_temp: не удалять рабочий каталог стадий 0-1
     :param options: словарь опций декодера (prefix, auto_include и т.п.)
@@ -283,9 +298,12 @@ def extract(src_file, *, db_path=None, dump_dir=None, temp_dir=None, keep_temp=F
         source_sha256 = file_sha256(src_file)
     print(f'SHA-256 исходного файла: {source_sha256} ({src_size} байт)')
 
-    own_temp = temp_dir is None
-    if own_temp:
+    if temp_dir is None:
         temp_dir = make_temp_dir(db_path or dump_dir)
+    else:
+        temp_dir = os.path.abspath(temp_dir)
+        os.makedirs(long_path(temp_dir), exist_ok=True)
+        temp_dir = tempfile.mkdtemp(prefix='confdb_', dir=temp_dir)
 
     stats = {'src': src_file, 'src_sha256': source_sha256, 'src_size': src_size,
              'temp_dir': temp_dir, 'dump_dir': dump_dir, 'db': db_path}
@@ -297,7 +315,8 @@ def extract(src_file, *, db_path=None, dump_dir=None, temp_dir=None, keep_temp=F
             from .v8 import helper
             from .db.writer import write_db
             virtual_root, payload_dir, headers_dir = decode_tree_stream(
-                src_file, temp_dir, options=options, workers=workers)
+                src_file, temp_dir, options=options, workers=workers,
+                keep_raw=keep_temp, stats=stats)
             vt = helper.payload_read(payload_dir)
             db_path = os.path.abspath(db_path)
             print(f'Пишем базу данных {db_path} (поток, без диска стадии 3)')
@@ -306,7 +325,8 @@ def extract(src_file, *, db_path=None, dump_dir=None, temp_dir=None, keep_temp=F
                                         source_size=src_size,
                                         store_blobs=options.get('store_blobs', False),
                                         workers=workers, build_fts=build_fts,
-                                        headers_dir=headers_dir, virtual_tree=vt)
+                                        headers_dir=headers_dir, virtual_tree=vt,
+                                        skipped_objects=stats['skipped_objects'])
             stats['stream'] = True
         else:
             # Дисковое дерево (--no-stream или дамп). Поток заголовков включаем
@@ -316,7 +336,8 @@ def extract(src_file, *, db_path=None, dump_dir=None, temp_dir=None, keep_temp=F
             # с заголовками); sink-дерево без заголовков давало бы рассинхрон.
             headers_dir = os.path.join(temp_dir, 'headers') if (db_path and dump_dir) else None
             stage3 = decode_tree(src_file, temp_dir, options=options, workers=workers,
-                                 dump_dir=dump_dir, headers_dir=headers_dir)
+                                 dump_dir=dump_dir, headers_dir=headers_dir,
+                                 keep_raw=keep_temp, stats=stats)
 
             if db_path:
                 # импорт здесь, чтобы не тянуть sqlite при работе без БД
@@ -328,11 +349,12 @@ def extract(src_file, *, db_path=None, dump_dir=None, temp_dir=None, keep_temp=F
                                             source_size=src_size,
                                             store_blobs=options.get('store_blobs', False),
                                             workers=workers, build_fts=build_fts,
-                                            headers_dir=headers_dir)
+                                            headers_dir=headers_dir,
+                                            skipped_objects=stats['skipped_objects'])
 
         stats['dump_dir'] = dump_dir if dump_dir else None
     finally:
-        if own_temp and not keep_temp:
+        if not keep_temp:
             remove_tree(temp_dir, workers=max(workers, 4))
             stats['temp_dir'] = None
 

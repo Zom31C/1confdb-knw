@@ -13,8 +13,7 @@ from datetime import datetime
 
 from . import config as user_config
 from .db.writer import write_db
-from .extract import remove_tree
-from .v8 import container_reader
+from .extract import remove_tree, unpack_stage1
 from .v8 import helper
 from .v8.decoder import Decoder
 
@@ -70,11 +69,7 @@ def bench(src_file, *, sample=1000, candidates=None, store=True):
     temp_dir = tempfile.mkdtemp(prefix='confdb_bench_')
     results = {}
     try:
-        stage0 = os.path.join(temp_dir, 'decode_stage_0')
-        stage1 = os.path.join(temp_dir, 'decode_stage_1')
-        print(f'Бенчмарк: стадии 0/1 по {src_file}')
-        container_reader.extract(src_file, stage0, deflate=False, recursive=False)
-        container_reader.decompress_and_extract(stage0, stage1)
+        stage1 = unpack_stage1(src_file, temp_dir)
 
         # как в v8.decoder.decode: рабочий каталог — последний контейнер стадии 1
         containers = sorted(os.listdir(stage1),

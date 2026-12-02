@@ -16,6 +16,8 @@ import re
 import shutil
 import sqlite3
 import xml.sax.saxutils
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 
 import hashlib
@@ -59,7 +61,21 @@ ROOT_TYPES = ('Configuration', 'ConfigurationExtension', 'ExternalDataProcessor'
 # декодированного содержимого cf — основа инкрементального обновления базы
 # прямо из .cf (cf_update.update_cf, 2026-11-16). Данные не меняются, но
 # состояние гранул есть только у баз, собранных/обновлённых ревизией 15+.
-SCHEMA_VERSION = 15
+# 16 — source.skipped_objects: число пропусков при декодировании с --skip-errors.
+SCHEMA_VERSION = 16
+
+_UPDATE_INDEXES = (
+    'CREATE INDEX IF NOT EXISTS ix_role_right_tabular ON role_right(target_tabular_id)',
+    'CREATE INDEX IF NOT EXISTS ix_role_right_subobject ON role_right(target_subobject_id)',
+    'CREATE INDEX IF NOT EXISTS ix_predef_subconto_kind ON predefined_subconto(kind_id)',
+    'CREATE INDEX IF NOT EXISTS ix_subsystem_content_target ON subsystem_content(target_id)',
+)
+
+
+def ensure_update_indexes(conn):
+    """Индексы обратных внешних ключей для каскадов в уже собранных базах."""
+    for sql in _UPDATE_INDEXES:
+        conn.execute(sql)
 
 RE_UUID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
 
@@ -1100,7 +1116,7 @@ def _extract_predefined(bin_path, header=None):
     if not _vexists(bin_path):
         return [], []
     try:
-        if _VIRTUAL is not None:
+        if _VIRTUAL.get() is not None:
             data = helper.brace_read_bytes(_vbytes(bin_path), os.path.basename(bin_path))
         else:
             data = helper.brace_file_read(os.path.dirname(bin_path),
@@ -1216,7 +1232,8 @@ CREATE TABLE source (
     root_uuid TEXT,
     file_size INTEGER,
     file_sha256 TEXT,
-    extractor_version TEXT
+    extractor_version TEXT,
+    skipped_objects INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE meta_object (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1536,6 +1553,7 @@ CREATE TABLE cf_granule (
     sha256 TEXT NOT NULL
 );
 """
+SCHEMA += '\n'.join(sql + ';' for sql in _UPDATE_INDEXES)
 
 TEXT_KINDS = ('bsl', 'html', 'htm', 'txt', 'json', 'xml', 'css', 'js')
 
@@ -1551,7 +1569,7 @@ TEXT_KINDS = ('bsl', 'html', 'htm', 'txt', 'json', 'xml', 'css', 'js')
 INSERT_SQL = {
     'source':
         'INSERT INTO source (file, created, file_size, file_sha256,'
-        ' extractor_version) VALUES (?, ?, ?, ?, ?)',
+        ' extractor_version, skipped_objects) VALUES (?, ?, ?, ?, ?, ?)',
     'cf_granule':
         'INSERT OR REPLACE INTO cf_granule (path, sha256) VALUES (?, ?)',
     'meta_object':
@@ -1649,7 +1667,7 @@ def _scan_tree(root):
     Порядок совпадает с прежним os.walk + sorted(filenames): каталоги в порядке
     scandir, файлы по имени (от него зависят id строк в базе).
     """
-    if _VIRTUAL is not None:
+    if _VIRTUAL.get() is not None:
         return _scan_tree_virtual(root)
     result = []
 
@@ -1680,7 +1698,7 @@ def _scan_tree_virtual(root):
     """
     files_by_dir = {}
     subdirs = {}
-    for rel, data in _VIRTUAL.items():
+    for rel, data in _VIRTUAL.get().items():
         d, name = os.path.split(rel)
         files_by_dir.setdefault(d, []).append((name, len(data)))
         parts = d.split('/') if d else []
@@ -1751,12 +1769,23 @@ def _find_objects(tree, dump_dir):
 # (v8/helper.payload_read); write_db получает их словарём {rel-путь: байты} и
 # читает через _vbytes/_vtext/_vexists вместо диска. В инкременте cf и при
 # чтении готового дампа _VIRTUAL is None — те же функции читают диск как раньше.
-_VIRTUAL = None       # {rel-путь через '/': байты файла}
-_VIRTUAL_ROOT = None  # абсолютный корень виртуального дерева (dump_dir)
+_VIRTUAL = ContextVar('virtual_tree', default=None)
+_VIRTUAL_ROOT = ContextVar('virtual_root', default=None)
+
+
+@contextmanager
+def _using_virtual_tree(root, tree):
+    tree_token = _VIRTUAL.set(tree)
+    root_token = _VIRTUAL_ROOT.set(os.path.abspath(root))
+    try:
+        yield
+    finally:
+        _VIRTUAL_ROOT.reset(root_token)
+        _VIRTUAL.reset(tree_token)
 
 
 def _vrel(path):
-    return os.path.relpath(path, _VIRTUAL_ROOT).replace(os.sep, '/')
+    return os.path.relpath(path, _VIRTUAL_ROOT.get()).replace(os.sep, '/')
 
 
 def _vbytes(path):
@@ -1765,19 +1794,19 @@ def _vbytes(path):
     Отсутствие файла в виртуальном дереве даёт FileNotFoundError как open() на
     диске — чтобы состояния ошибок (например, role_rights_state.error) совпадали.
     """
-    if _VIRTUAL is not None:
+    if _VIRTUAL.get() is not None:
         rel = _vrel(path)
-        if rel not in _VIRTUAL:
+        if rel not in _VIRTUAL.get():
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT),
                                     helper.long_path(path))
-        return _VIRTUAL[rel]
+        return _VIRTUAL.get()[rel]
     with open(helper.long_path(path), 'rb') as f:
         return f.read()
 
 
 def _vexists(path):
-    if _VIRTUAL is not None:
-        return _vrel(path) in _VIRTUAL
+    if _VIRTUAL.get() is not None:
+        return _vrel(path) in _VIRTUAL.get()
     return os.path.isfile(helper.long_path(path))
 
 
@@ -1980,6 +2009,22 @@ def _parse_bsl_worker(path):
 def _parse_bsl_text_worker(text):
     """Разбор модуля по тексту (stream-сборка: тела передаются через IPC)."""
     return parse_methods(text)
+
+
+def parse_bsl_modules(paths, workers):
+    """Разбирает все переданные модули в одном пуле и сохраняет их порядок."""
+    if _VIRTUAL.get() is not None:
+        worker = _parse_bsl_text_worker
+        inputs = [_vtext(path) for path in paths]
+    else:
+        worker = _parse_bsl_worker
+        inputs = paths
+    pool_size = min(workers, MAX_PARSE_WORKERS, len(inputs))
+    if pool_size < 2:
+        return list(map(worker, inputs))
+    import multiprocessing
+    with multiprocessing.get_context('spawn').Pool(pool_size) as pool:
+        return pool.map(worker, inputs, chunksize=max(1, len(inputs) // (pool_size * 8)))
 
 
 # Индекс именно по телам МЕТОДОВ: module.body — это модуль минус код методов
@@ -2249,6 +2294,7 @@ def granule_fingerprints(dump_dir, tree, rel_by_dir):
     любой её файл (заголовок, модуль, макет, права…). Хэши считаются потоково.
     """
     from ..extract import file_sha256
+    virtual = _VIRTUAL.get()
     per = {}
     for dirpath, files in tree:
         rel = rel_by_dir[dirpath]
@@ -2256,15 +2302,15 @@ def granule_fingerprints(dump_dir, tree, rel_by_dir):
         prefix = rel + '/' if rel else ''
         for fn, _size in files:
             per.setdefault(granule, []).append(
-                (prefix + fn, os.path.join(dirpath, fn)))
+                (prefix + fn, None if virtual is not None else os.path.join(dirpath, fn)))
     out = {}
     for granule, items in per.items():
         digest = hashlib.sha256()
         for rel_file, full in sorted(items):
             digest.update(rel_file.encode('utf-8'))
             digest.update(b'\0')
-            if _VIRTUAL is not None:
-                digest.update(hashlib.sha256(_vbytes(full)).hexdigest().encode('ascii'))
+            if virtual is not None:
+                digest.update(hashlib.sha256(virtual[rel_file]).hexdigest().encode('ascii'))
             else:
                 digest.update(file_sha256(full).encode('ascii'))
             digest.update(b'\n')
@@ -2353,7 +2399,7 @@ def _role_right_rows(conn, role_id, role_dir, resolver, stats):
     uuid общим резолвером. Сбой разбора одной роли не прерывает запись.
     """
     try:
-        if _VIRTUAL is not None:
+        if _VIRTUAL.get() is not None:
             parsed = rights.parse_role_file(
                 role_dir, raw=_vbytes(os.path.join(role_dir, 'Role.0.c1brace')))
         else:
@@ -2415,7 +2461,7 @@ def _write_role_rights(conn, dump_dir, stats):
 
 def write_db(dump_dir, db_path, *, source_file=None, source_sha256=None,
              source_size=None, store_blobs=False, workers=1,
-             build_fts=True, headers_dir=None, virtual_tree=None):
+             build_fts=True, headers_dir=None, virtual_tree=None, skipped_objects=0):
     """Пишет дамп стадии 3 в SQLite. Возвращает статистику.
 
     `virtual_tree` — {rel-путь через '/': байты файла} виртуального дерева
@@ -2423,25 +2469,17 @@ def write_db(dump_dir, db_path, *, source_file=None, source_sha256=None,
     dump_dir — лишь корень для rel-путей, каталог на диске не нужен. Без
     virtual_tree читается дисковый каталог dump_dir (или поток headers_dir).
     """
-    global _VIRTUAL, _VIRTUAL_ROOT
-    if virtual_tree is not None:
-        _VIRTUAL = virtual_tree
-        _VIRTUAL_ROOT = os.path.abspath(dump_dir)
-        # headers_dir может сосуществовать с virtual_tree (гибрид: заголовки из
-        # быстрого потока, файлы из виртуального дерева); без него — no-sink путь
-    try:
+    with _using_virtual_tree(dump_dir, virtual_tree):
         return _write_db_impl(dump_dir, db_path, source_file=source_file,
                               source_sha256=source_sha256, source_size=source_size,
                               store_blobs=store_blobs, workers=workers,
-                              build_fts=build_fts, headers_dir=headers_dir)
-    finally:
-        _VIRTUAL = None
-        _VIRTUAL_ROOT = None
+                              build_fts=build_fts, headers_dir=headers_dir,
+                              skipped_objects=skipped_objects)
 
 
 def _write_db_impl(dump_dir, db_path, *, source_file=None, source_sha256=None,
                    source_size=None, store_blobs=False, workers=1,
-                   build_fts=True, headers_dir=None):
+                   build_fts=True, headers_dir=None, skipped_objects=0):
     """Пишет дамп каталога stage 3 в SQLite. Возвращает статистику.
 
     :param dump_dir: каталог результата декодера (стадия 3)
@@ -2462,7 +2500,7 @@ def _write_db_impl(dump_dir, db_path, *, source_file=None, source_sha256=None,
         файлов <Класс>.json и <Класс>.id.json дампа — на УНФ это 6 с из 27
     """
     dump_dir = os.path.abspath(dump_dir)
-    if _VIRTUAL is None and not os.path.isdir(dump_dir):
+    if _VIRTUAL.get() is None and not os.path.isdir(dump_dir):
         raise FileNotFoundError(dump_dir)
     if os.path.isdir(db_path):
         raise ValueError(f'Путь БД указывает на каталог: {db_path}')
@@ -2515,7 +2553,7 @@ def _write_db_impl(dump_dir, db_path, *, source_file=None, source_sha256=None,
         cur = conn.execute(
             INSERT_SQL['source'],
             (source_file or '', datetime.now().isoformat(timespec='seconds'),
-             source_size, source_sha256, __version__)
+             source_size, source_sha256, __version__, skipped_objects)
         )
         source_id = cur.lastrowid
 
@@ -2706,26 +2744,7 @@ def _write_db_impl(dump_dir, db_path, *, source_file=None, source_sha256=None,
 
         # CPU-тяжёлый разбор модулей — в пуле процессов; данные остаются на диске
         # (в stream-сборке диска нет — тела модулей передаются воркерам через IPC)
-        if _VIRTUAL is not None:
-            bsl_texts = [_vtext(t[0]) for t in bsl_tasks]
-            if workers > 1 and len(bsl_texts) > 1:
-                import multiprocessing
-                pool_size = min(workers, MAX_PARSE_WORKERS, len(bsl_texts))
-                mp_ctx = multiprocessing.get_context('spawn')
-                with mp_ctx.Pool(pool_size) as pool:
-                    parsed = pool.map(_parse_bsl_text_worker, bsl_texts,
-                                      chunksize=max(1, len(bsl_texts) // (pool_size * 8)))
-            else:
-                parsed = [_parse_bsl_text_worker(tx) for tx in bsl_texts]
-        elif workers > 1 and len(bsl_tasks) > 1:
-            import multiprocessing
-            pool_size = min(workers, MAX_PARSE_WORKERS, len(bsl_tasks))
-            mp_ctx = multiprocessing.get_context('spawn')
-            with mp_ctx.Pool(pool_size) as pool:
-                parsed = pool.map(_parse_bsl_worker, [t[0] for t in bsl_tasks],
-                                  chunksize=max(1, len(bsl_tasks) // (pool_size * 8)))
-        else:
-            parsed = [_parse_bsl_worker(t[0]) for t in bsl_tasks]
+        parsed = parse_bsl_modules([task[0] for task in bsl_tasks], workers)
         parsed_by_path = {t[0]: (res[0], res[1], t[2], t[3])
                           for t, res in zip(bsl_tasks, parsed)}
 
@@ -2795,7 +2814,7 @@ def _write_db_impl(dump_dir, db_path, *, source_file=None, source_sha256=None,
                         stats['skd'] += len(skd)
                     # содержимое пакета XDTO — тоже XML в .bin, но другой разметки
                     package = xdto.parse_package(
-                        full, raw=_vbytes(full) if _VIRTUAL is not None else None)
+                        full, raw=_vbytes(full) if _VIRTUAL.get() is not None else None)
                     if package:
                         _insert_xdto(conn, object_id, package, stats)
                 file_params.append((source_id, object_id, rel_file, ext or 'bin', size, data))

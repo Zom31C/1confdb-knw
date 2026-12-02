@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 import concurrent.futures
 import os
-import zlib
+from itertools import islice
 
 from . import helper
 from . import progress
-from .container import Container, Container64
-from .ext_exception import ExtException
+from .container import Container, Container64, MAGIC_32, write_entry
+from .container_doc import READ_CHUNK
 from .helper import long_path
 
 
@@ -18,7 +18,7 @@ def extract(filename, folder, deflate=True, recursive=True):
     :type filename: string
     :param folder: каталог назначения
     :type folder: string
-    :param deflate: паспаковка
+    :param deflate: распаковка
     :type deflate: boolean
     :param recursive: рекурсивно достаем все контейнеры
     :type recursive: boolean
@@ -26,40 +26,75 @@ def extract(filename, folder, deflate=True, recursive=True):
     print(f'{"Распаковываем бинарник":30}:', end="")
     helper.clear_dir(folder)
     with open(long_path(filename), 'rb') as f:
-        offset = 0
-        container_index = 0
-        while True:
-            try:
-                container = detect_format(f, offset)
-                container.read(f, offset)
-                container.extract(os.path.join(folder, str(container_index)), deflate, recursive)
-                container_index += 1
-                offset += container.size
-                if offset == 0:
-                    raise NotImplementedError()
-            except EOFError:
-                return
-            except Exception as err:
-                raise err from err
+        for index, container in enumerate(_read_containers(f)):
+            container.extract(os.path.join(folder, str(index)), deflate, recursive)
+
+
+def _read_containers(file):
+    offset = 0
+    while True:
+        try:
+            container = detect_format(file, offset)
+        except EOFError:
+            return
+        container.read(file, offset)
+        yield container
+        offset += container.size
 
 
 def detect_format(f, offset):
     f.seek(offset)
     first = f.read(8)
-    if first[0:4] == b'\xFF\xFF\xFF\x7F':
+    if first.startswith(MAGIC_32):
         return Container()
-    elif first == b'':
+    if not first:
         raise EOFError()
-    # elif first == b'\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF':
-    else:
-        return Container64()
-        # raise Exception('Файл не является контейнером')
+    return Container64()
+
+
+def unpack(filename, folder):
+    """Стадии 0–1 за один проход: читает сжатые документы прямо из исходника."""
+    helper.clear_dir(folder)
+    filename = long_path(filename)
+    with open(filename, 'rb') as source:
+        containers = list(_read_containers(source))
+    if not containers:
+        raise ValueError('Файл контейнера пуст')
+
+    bar = progress.start('Разжимаем файлы контейнеров',
+                         sum(entry.size for c in containers for entry in c.files.values()))
+
+    def unpack_batch(container, dest, entries):
+        # У каждого задания свой указатель чтения, seek разных потоков независимы.
+        with open(filename, 'rb') as source:
+            for entry in entries:
+                container.extract_file(source, entry, dest, deflate=True, recursive=True)
+                if bar.enabled:
+                    bar.update(entry.size, entry.name)
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+            futures = []
+            for index, container in enumerate(containers):
+                dest = os.path.join(folder, str(index))
+                helper.makedirs(dest)
+                entries = iter(container.files.values())
+                for batch in iter(lambda: list(islice(entries, 128)), []):
+                    futures.append(pool.submit(unpack_batch, container, dest, batch))
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    future.result()
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+    finally:
+        progress.finish()
 
 
 def decompress_and_extract(src_folder, dest_folder):
     helper.clear_dir(dest_folder)
     containers = os.listdir(src_folder)
-    helper.clear_dir(dest_folder)
     tasks = []
     total = 0
     show_progress = progress.is_enabled()
@@ -98,41 +133,6 @@ def decompress_and_extract(src_folder, dest_folder):
 def decompress_file_and_extract(params):
     src_folder, filename, dest_folder = params
     src_path = os.path.join(src_folder, filename)
-    dest_path = os.path.join(dest_folder, filename)
-    file_is_container = None
-
-    # wbits = -15 т.к. у архивированных файлов нет заголовков
-    decompressor = zlib.decompressobj(-15)
-    try:
-        with open(long_path(dest_path), 'wb') as dest:
-            with open(long_path(src_path), 'rb') as src:
-                while True:
-                    buf = decompressor.unconsumed_tail
-                    if buf == b'':
-                        buf = src.read(8192)
-                        if buf == b'':
-                            break
-                    data = decompressor.decompress(buf)
-                    if file_is_container is None:
-                        file_is_container = data[0:4] == b'\xFF\xFF\xFF\x7F'
-                    if data == b'':
-                        break
-                    dest.write(data)
-
-        # Каждый файл внутри контейнера может быть контейнером
-        # Для проверки является ли файл контейнером проверим первые 4 бита
-        # Способ проверки ненадежный - нужно придумать что-то другое
-
-        if file_is_container:
-            temp_filename = dest_path + ".temp"
-            os.rename(long_path(dest_path), long_path(temp_filename))
-            with open(long_path(temp_filename), 'rb') as f:
-                container = Container()
-                container.read(f)
-                container.extract(dest_path, recursive=True)
-            os.remove(long_path(temp_filename))
-
-    except Exception as err:
-        raise ExtException(
-            parent=err, message="Ошибка при разархифировании контейнера",
-            detail=f'{filename} ({err})')
+    with open(long_path(src_path), 'rb') as src:
+        write_entry(dest_folder, filename, iter(lambda: src.read(READ_CHUNK), b''),
+                    deflate=True, recursive=True)

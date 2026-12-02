@@ -28,8 +28,8 @@ def build_parser():
                         'файла: до распаковки сравнивается SHA-256 исходника '
                         '(885 МБ — 1,7 с) с отпечатком в source')
     p.add_argument('--dump', metavar='DIR', help='сохранить распакованное дерево в каталог')
-    p.add_argument('--temp-dir', metavar='DIR', help='рабочий каталог для стадий 0-1')
-    p.add_argument('--keep-temp', action='store_true', help='не удалять рабочий каталог')
+    p.add_argument('--temp-dir', metavar='DIR', help='создать рабочий подкаталог внутри DIR')
+    p.add_argument('--keep-temp', action='store_true', help='сохранить рабочий каталог со стадией 0')
     p.add_argument('--prefix', metavar='STR', help='префикс имён объектов для снятия')
     p.add_argument('--store-blobs', action='store_true',
                    help='хранить бинарные файлы в БД как BLOB')
@@ -760,7 +760,7 @@ def main(argv=None):
         print(f'Ошибка: {err}', file=sys.stderr)
         return 1
 
-    for key in ('src', 'src_sha256', 'db', 'dump_dir', 'db_rows', 'elapsed'):
+    for key in ('src', 'src_sha256', 'db', 'dump_dir', 'temp_dir', 'db_rows', 'elapsed'):
         if stats.get(key) is not None:
             print(f'{key}: {stats[key]}')
     return 0

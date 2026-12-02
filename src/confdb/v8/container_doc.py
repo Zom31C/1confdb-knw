@@ -4,108 +4,73 @@
 Происхождение кода — NOTICE.md (v8unpack, MIT); только чтение.
 """
 import collections
-import math
 from struct import unpack
 
-Block = collections.namedtuple('Block', 'doc_size, current_block_size, next_block_offset, data')
+Block = collections.namedtuple('Block', 'doc_size, current_block_size, next_block_offset')
+READ_CHUNK = 1 << 20
 
 
 class Document:
     def __init__(self, container):
         self.container = container
-        self.full_size = 0  # include all header size
-        self.data_size = 0
+        self.full_size = 0
 
     def read(self, file, offset, min_block_size=0):
-        document_data = self.read_chunk(file, offset, min_block_size)
-        return b''.join([chunk for chunk in document_data])
+        block = self.describe(file, offset, min_block_size)
+        return b''.join(self.read_chunk(file, offset, block))
 
-    def read_chunk(self, file, offset, min_block_size=0):
-        """
-        Считывает документ из контейнера. В качестве данных документа возвращается генератор.
-
-        :param file: объект файла контейнера
-        :type file: BufferedReader
-        :param offset: смещение документа в контейнере
-        :type offset: int
-        :return: данные документа
-        :rtype:
-        """
-        gen = self._read_gen(file, offset, min_block_size)
-
-        try:
-            self.data_size = next(gen)
-        except StopIteration:
-            self.data_size = 0
-
-        return gen
-
-    def _read_gen(self, file, offset, min_block_size=0):
-        """
-        Создает генератор чтения данных документа в контейнере.
-        Первое значение генератора - размер документа (байт).
-        Остальные значения - данные блоков, составляющих документ
-
-        :param file: объект файла контейнера
-        :type file: BufferedReader
-        :param offset: смещение документа в контейнере (байт)
-        :type offset: int
-        :return: генератор чтения данных документа
-        """
-        header_block = self.read_block(file, offset)
-        doc_size = max(header_block.doc_size, min_block_size)
-        if doc_size > header_block.current_block_size:
-            self.full_size = doc_size + math.ceil(
-                header_block.doc_size / header_block.current_block_size) * min_block_size
+    def describe(self, file, offset, min_block_size=0):
+        """Считывает первый заголовок и вычисляет вклад документа в размер контейнера."""
+        block = self.read_block(file, offset)
+        doc_size = max(block.doc_size, min_block_size)
+        if block.current_block_size and doc_size > block.current_block_size:
+            count = (block.doc_size + block.current_block_size - 1) // block.current_block_size
+            self.full_size = doc_size + count * min_block_size
             if min_block_size == self.container.index_block_size:
                 self.full_size += self.container.index_block_size
         else:
             self.full_size = doc_size + self.container.block_header_size
+        return block
 
-        if header_block is None:
-            return
-        else:
-            yield header_block.doc_size
-            yield header_block.data
+    def read_chunk(self, file, offset, block):
+        """Читает заявленный объём документа ограниченными порциями."""
+        remaining = block.doc_size
+        seen = set()
+        while remaining:
+            if offset in seen or not block.current_block_size:
+                raise ValueError(f'Некорректная цепочка блоков по смещению {offset}')
+            seen.add(offset)
+            position = self.container.offset + offset + self.container.block_header_size
+            size = min(block.current_block_size, remaining)
+            if position + size > self.container.file_size:
+                raise ValueError(f'Неполный блок данных по смещению {offset}')
+            file.seek(position)
+            remaining -= size
+            while size:
+                count = min(size, READ_CHUNK)
+                data = file.read(count)
+                if len(data) != count:
+                    raise ValueError(f'Неполный блок данных по смещению {offset}')
+                yield data
+                size -= count
+            if remaining:
+                offset = block.next_block_offset
+                if offset == self.container.end_marker:
+                    raise ValueError(f'В документе не хватает {remaining} байт')
+                block = self.read_block(file, offset)
 
-            left_bytes = header_block.doc_size - len(header_block.data)
-            next_block_offset = header_block.next_block_offset
-
-            while left_bytes > 0 and next_block_offset != self.container.end_marker:
-                block = self.read_block(file, next_block_offset, left_bytes)
-                left_bytes -= len(block.data)
-                yield block.data
-                next_block_offset = block.next_block_offset
-
-    def read_block(self, file, offset, max_data_length=None):
-        """
-        Считывает блок данных из контейнера.
-
-        :param file: объект файла контейнера
-        :type file: BufferedReader
-        :param offset: смещение блока в файле контейнера (байт)
-        :type offset: int
-        :param max_data_length: максимальный размер считываемых данных из блока (байт)
-        :type max_data_length: int
-        :return: объект блока данных
-        :rtype: Block
-        """
-        file.seek(offset + self.container.offset)
+    def read_block(self, file, offset):
+        """Читает заголовок блока по смещению относительно начала контейнера."""
+        position = self.container.offset + offset
         header_size = self.container.block_header_size
-        buff = file.read(header_size)
-        if not buff:
-            return
-        header = unpack(self.container.block_header_fmt, buff)
-
-        doc_size = int(header[1], 16)
-        current_block_size = int(header[3], 16)
-        next_block_offset = int(header[5], 16)
-
-        if max_data_length is None:
-            max_data_length = min(current_block_size, doc_size)
-
-        data_size = min(current_block_size, max_data_length)
-
-        data = file.read(data_size)
-
-        return Block(doc_size, current_block_size, next_block_offset, data)
+        if offset < self.container.header_size or position + header_size > self.container.file_size:
+            raise ValueError(f'Смещение блока вне контейнера: {offset}')
+        file.seek(position)
+        data = file.read(header_size)
+        if len(data) != header_size:
+            raise ValueError(f'Неполный заголовок блока по смещению {offset}')
+        header = unpack(self.container.block_header_fmt, data)
+        block = Block(int(header[1], 16), int(header[3], 16), int(header[5], 16))
+        if min(block) < 0:
+            raise ValueError(f'Некорректный заголовок блока по смещению {offset}')
+        return block

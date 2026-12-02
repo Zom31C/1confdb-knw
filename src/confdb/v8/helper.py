@@ -9,6 +9,8 @@ import shutil
 import time
 import uuid
 from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
+from contextvars import ContextVar
+from threading import local
 
 from .ext_exception import ExtException
 from .json_container_decoder import JsonContainerDecoder, BigBase64
@@ -75,7 +77,7 @@ def json_write(data, path, file_name):
     """
     _path = os.path.normpath(os.path.join(path, file_name))
     text = json.dumps(data, ensure_ascii=False)
-    if _STREAM is not None:
+    if stream_active():
         _stream_put(path, file_name, _text_bytes(text, 'utf-8'))
         return
     makedirs(path, exist_ok=True)
@@ -93,15 +95,16 @@ def json_write(data, path, file_name):
 # и единственное, что она сериализует повторно в meta_object.header_json (1.8 с).
 # Когда нужна база, а дерево дампа — нет, оба файла не пишутся: их содержимое
 # уходит потоком по одному файлу на процесс, который запись читает целиком.
-_SINKS = {}
+_HANDLES = local()
 
 
 def _sink_handle(sink_dir):
-    handle = _SINKS.get(sink_dir)
+    handles = vars(_HANDLES).setdefault('headers', {})
+    handle = handles.get(sink_dir)
     if handle is None:
         os.makedirs(long_path(sink_dir), exist_ok=True)
         handle = open(long_path(os.path.join(sink_dir, f'headers-{os.getpid()}.pkl')), 'wb')
-        _SINKS[sink_dir] = handle
+        handles[sink_dir] = handle
     return handle
 
 
@@ -136,12 +139,11 @@ def sink_read(sink_dir):
 
 def sink_close():
     """Закрывает файлы потока; вызывается и по завершении процесса (atexit)."""
-    for handle in _SINKS.values():
+    for handle in vars(_HANDLES).pop('headers', {}).values():
         try:
             handle.close()
         except OSError:
             pass
-    _SINKS.clear()
 
 
 atexit.register(sink_close)
@@ -155,42 +157,44 @@ atexit.register(sink_close)
 # читает этот поток как виртуальное дерево, побайтово идентичное дисковому,
 # поэтому её штатный путь «без потока заголовков» даёт ту же базу. Дерево на
 # диск при этом не пишется (экономия записи стадии 3, обратного чтения и очистки).
-_STREAM = None
-_PAYLOAD_SINKS = {}
+_STREAM = ContextVar('stream', default=None)
 
 
 def stream_begin(root_dir, sink_dir):
     """Включает перехват записи дерева: root_dir — корень виртуального дерева."""
-    global _STREAM
-    _STREAM = {'root': os.path.abspath(root_dir), 'sink': sink_dir}
+    return _STREAM.set((os.path.abspath(root_dir), sink_dir))
 
 
-def stream_end():
-    global _STREAM
-    _STREAM = None
+def stream_end(token=None):
+    if token is None:
+        _STREAM.set(None)
+    else:
+        _STREAM.reset(token)
 
 
 def stream_active():
-    return _STREAM is not None
+    return _STREAM.get() is not None
 
 
 def _payload_handle(sink_dir):
-    handle = _PAYLOAD_SINKS.get(sink_dir)
+    handles = vars(_HANDLES).setdefault('payload', {})
+    handle = handles.get(sink_dir)
     if handle is None:
         os.makedirs(long_path(sink_dir), exist_ok=True)
         # 'ab': поток можно дооткрыть после payload_close (например, dummy.zip
         # создаётся после Decoder.decode); pickle-записи просто дописываются
         handle = open(long_path(os.path.join(sink_dir, f'payload-{os.getpid()}.pkl')), 'ab')
-        _PAYLOAD_SINKS[sink_dir] = handle
+        handles[sink_dir] = handle
     return handle
 
 
 def _stream_put(path, file_name, data):
     """Записывает байты файла в поток дерева (rel-путь от корня виртуального дерева)."""
     import pickle
+    root_dir, sink_dir = _STREAM.get()
     full = os.path.normpath(os.path.join(path, file_name))
-    rel = os.path.relpath(full, _STREAM['root']).replace(os.sep, '/')
-    pickle.dump((rel, data), _payload_handle(_STREAM['sink']), protocol=4)
+    rel = os.path.relpath(full, root_dir).replace(os.sep, '/')
+    pickle.dump((rel, data), _payload_handle(sink_dir), protocol=4)
 
 
 def _text_bytes(data, encoding):
@@ -225,12 +229,11 @@ def payload_read(sink_dir):
 
 
 def payload_close():
-    for handle in _PAYLOAD_SINKS.values():
+    for handle in vars(_HANDLES).pop('payload', {}).values():
         try:
             handle.close()
         except OSError:
             pass
-    _PAYLOAD_SINKS.clear()
 
 
 atexit.register(payload_close)
@@ -238,7 +241,7 @@ atexit.register(payload_close)
 
 def copy_file(src, dest):
     """Копия файла: в stream-режиме — байты в поток дерева, иначе shutil.copy2."""
-    if _STREAM is not None:
+    if stream_active():
         with open(long_path(src), 'rb') as file:
             data = file.read()
         dest_dir, dest_name = os.path.split(dest)
@@ -249,7 +252,7 @@ def copy_file(src, dest):
 
 def copy_tree(src, dest):
     """Копия каталога: в stream-режиме — файлы в поток дерева, иначе shutil.copytree."""
-    if _STREAM is not None:
+    if stream_active():
         for dirpath, _dirs, filenames in os.walk(src):
             for fn in filenames:
                 full = os.path.join(dirpath, fn)
@@ -284,7 +287,7 @@ def txt_write(data, path, file_name, encoding='utf-8'):
     try:
         if data is None:
             return
-        if _STREAM is not None:
+        if stream_active():
             _stream_put(path, file_name, _text_bytes(data, encoding))
             return
         _path = os.path.normpath(os.path.join(path, file_name))
@@ -302,7 +305,7 @@ def txt_write(data, path, file_name, encoding='utf-8'):
 
 
 def bin_write(data, path, file_name):
-    if _STREAM is not None:
+    if stream_active():
         _stream_put(path, file_name, data)
         return
     _path = os.path.normpath(os.path.join(path, file_name))
@@ -409,7 +412,7 @@ def get_extension_from_comment(comment: str) -> str:
 
 
 def makedirs(name, exist_ok=False):
-    if _STREAM is not None:
+    if stream_active():
         return  # каталоги виртуального дерева подразумеваются rel-путями файлов
     for i in range(3):
         try:

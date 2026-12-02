@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>confdb — веб-интерфейс</title>
+<title>1confdb-knw</title>
 <style>
   :root{
     --bg:#eef1f8; --card:#fff; --ink:#1c2430; --muted:#647082; --line:#e2e7f0;
@@ -23,18 +23,19 @@
   ::-webkit-scrollbar-track{background:transparent}
   ::-webkit-scrollbar-thumb{background:#c3ccdd;border-radius:8px;border:2px solid var(--bg)}
   ::-webkit-scrollbar-thumb:hover{background:var(--brand)}
-  header{flex:0 0 auto;color:#fff;padding:16px 24px;display:flex;align-items:center;gap:14px;
-       background:
-         radial-gradient(120% 140% at 85% -20%, rgba(245,166,35,.28), transparent 45%),
-         radial-gradient(120% 160% at 100% 120%, rgba(91,140,255,.55), transparent 50%),
-         linear-gradient(120deg,#1e56d6,#2f6df6 55%,#4d82ff);
-       box-shadow:0 2px 14px rgba(20,40,90,.18)}
-  .brand-mark{flex:0 0 auto;width:40px;height:40px;border-radius:11px;display:flex;align-items:center;
-       justify-content:center;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.28)}
-  .brand-mark svg{width:24px;height:24px}
-  header .htext{min-width:0}
-  header h1{margin:0;font-size:19px;font-weight:650;letter-spacing:.01em}
-  header .sub{opacity:.92;font-size:12.5px;margin-top:2px}
+  .app-header{flex:0 0 auto;display:flex;align-items:center;gap:12px;padding:10px 24px;
+      color:#fff;background:linear-gradient(115deg,#183a92,#2359cc 62%,#275dcf);
+      box-shadow:0 2px 10px rgba(20,40,90,.16)}
+  .brand-mark{flex:none;display:block}
+  .repo-title{margin:0;font-size:19px;font-weight:650;line-height:1.2}
+  .repo-link{display:inline-flex;align-items:center;gap:7px;color:inherit;text-decoration:none}
+  .repo-link svg{opacity:.75}
+  .repo-link:hover{text-decoration:underline;text-underline-offset:4px}
+  .repo-link:focus-visible{outline:2px solid #fff;outline-offset:4px;border-radius:2px}
+  .app-version{padding:3px 8px;border:1px solid rgba(230,239,255,.36);border-radius:6px;
+      background:rgba(12,31,86,.23);color:#eaf1ff;font-size:12px;font-variant-numeric:tabular-nums}
+  .app-version:empty{display:none}
+  @media(max-width:480px){.app-header{padding:9px 14px;gap:9px}}
   nav{flex:0 0 auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:11px 24px;
       background:var(--card);border-bottom:1px solid var(--line);position:relative;z-index:8}
   nav button{border:1px solid var(--line);background:#fff;color:var(--ink);padding:8px 16px;
@@ -183,18 +184,22 @@
 </style>
 </head>
 <body>
-<header>
-  <div class="brand-mark" aria-hidden="true">
-    <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-      <ellipse cx="12" cy="5.5" rx="7.5" ry="3"/>
-      <path d="M4.5 5.5v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-6"/>
-      <path d="M4.5 11.5v6c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-6"/>
-    </svg>
-  </div>
-  <div class="htext">
-    <h1>confdb — база знаний конфигурации 1С:Предприятие 8</h1>
-    <div class="sub">MCP-сервер 1confdb-knw · извлечение · каталог cf · git-источники · группы баз · <span id="ver"></span></div>
-  </div>
+<header class="app-header">
+  <svg class="brand-mark" width="40" height="40" viewBox="0 0 40 40" aria-hidden="true" focusable="false">
+    <rect x=".5" y=".5" width="39" height="39" rx="11" fill="#132e6c" stroke="#7aa9ff"/>
+    <path d="m9 26 11 6.5L31 26M9 20.5 20 27l11-6.5" fill="none" stroke="#81afff"
+          stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M8 15 20 8l12 7-12 7Z" fill="#edf4ff"/>
+    <path d="m20 11 7 4-7 4-7-4Z" fill="#ffbf58"/>
+  </svg>
+  <h1 class="repo-title">
+    <a class="repo-link" href="https://github.com/Zom31C/1confdb-knw" target="_blank" rel="noopener noreferrer"
+       aria-label="1confdb-knw на GitHub">1confdb-knw
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"
+           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9 9 3M5 3h4v4"/></svg>
+    </a>
+  </h1>
+  <span id="ver" class="app-version"></span>
 </header>
 <nav id="nav">
   <button data-tab="server" class="active">MCP-сервер</button>

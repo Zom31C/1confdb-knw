@@ -1108,7 +1108,8 @@ class UiCore:
                     log('База собрана другой ревизией схемы распаковщика — '
                         'нужна пересборка.')
                 stats, build = {}, 'skip'
-                if (not git['changed'] and not force and not stale_schema
+                incomplete = bool(info and info['skipped_objects'])
+                if (not git['changed'] and not force and not stale_schema and not incomplete
                         and os.path.isfile(db)):
                     result['summary'] = 'изменений нет — база актуальна'
                     rec['last_result'] = 'no-change'
