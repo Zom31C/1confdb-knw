@@ -52,8 +52,9 @@ ID = r'[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё_0-9]*'
 # цепочки 'Таблица.Колонки.Добавить(' за обращение к общему модулю 'Колонки'.
 RE_DOTTED_CALL = re.compile(rf'(?<![\w.])({ID})\s*\.\s*({ID})\s*\(')
 # Обращение к менеджеру метаданных: 'Справочники.Номенклатура'
-RE_MANAGER = re.compile(rf'\b({"|".join(BSL_MANAGERS)})\s*\.\s*({ID})',
-                        re.IGNORECASE)
+RE_MANAGER = re.compile(
+    rf'(?P<prefix>\.\s*)?\b(?P<manager>{"|".join(BSL_MANAGERS)})\s*\.\s*'
+    rf'(?P<member>{ID})(?P<call>\s*\()?', re.IGNORECASE)
 # Одиночный вызов (локальный метод модуля или глобальный метод платформы)
 RE_PLAIN_CALL = re.compile(rf'(?<![\w.])(?<!\.)\b({ID})\s*\(')
 # Объявление метода: его имя — не вызов
@@ -119,13 +120,14 @@ def _blank(text):
     return ''.join(c if c == '\n' else ' ' for c in text)
 
 
-def scan(text):
+def scan(text, *, comments=None):
     """(текст без литералов и комментариев, список литералов).
 
     Литерал — (start, end, значение): строка в кавычках с '' как экранировкой
     и с поддержкой многострочных строк 1С, где продолжение начинается с '|'.
     Маска сохраняет длину и переводы строк, поэтому номера строк по ней
-    совпадают с исходными.
+    совпадают с исходными. При переданном списке comments сохраняются
+    тексты комментариев в порядке появления.
     """
     masked = []
     literals = []
@@ -162,6 +164,8 @@ def scan(text):
         elif ch == '/' and i + 1 < n and text[i + 1] == '/':
             j = text.find('\n', i)
             j = n if j < 0 else j
+            if comments is not None:
+                comments.append(text[i:j].strip())
             masked.append(' ' * (j - i))
             i = j
         else:
@@ -516,12 +520,16 @@ class BslContext:
             self.common[name.lower()] = {'name': name, 'path': path,
                                          'context': context or ''}
         self.common_methods = {}
+        self.unknown_signatures = set()
         for module, name, is_export, kind, signature in conn.execute(
                 'SELECT o.name, t.name, t.is_export, t.kind, t.signature '
                 'FROM method t JOIN module m ON m.id=t.module_id '
                 'JOIN meta_object o ON o.id=m.object_id '
                 "WHERE o.type='CommonModule'"):
-            self.common_methods[(module.lower(), name.lower())] = (
+            key = (module.lower(), name.lower())
+            if key in self.common_methods or signature is None:
+                self.unknown_signatures.add(key)
+            self.common_methods[key] = (
                 int(is_export or 0), kind, signature or '')
         self.objects = {}
         for name, typ, path in conn.execute(
@@ -543,7 +551,8 @@ class BslContext:
         return self.common_methods.get((module.lower(), name.lower()))
 
 
-def analyze(text, ctx=None, params=(), caller_context=None, self_name=None):
+def analyze(text, ctx=None, params=(), caller_context=None, self_name=None,
+            *, all_sites=False):
     """Разбор кода: общие модули, метаданные, запросы, неразрешённые обращения.
 
     Синтаксис текста модуля здесь не проверяется — этим занимается отдельный
@@ -553,6 +562,8 @@ def analyze(text, ctx=None, params=(), caller_context=None, self_name=None):
     :param params: имена параметров метода (считаются локальными)
     :param caller_context: 'client' | 'server' | None — контекст вызывающего кода
     :param self_name: имя разбираемого метода (его объявление — не вызов)
+    :param all_sites: сохранять повторные места вызова общих модулей и обращения
+        к метаданным
     """
     masked, literals = scan(text)
     lines = LineIndex(text)
@@ -563,6 +574,7 @@ def analyze(text, ctx=None, params=(), caller_context=None, self_name=None):
     report = {
         'modules': [],        # (модуль, метод, строка, состояние)
         'metadata': [],       # (менеджер, имя, строка, путь или None)
+        'manager_calls': [],  # (менеджер коллекции, метод, строка)
         'queries': [],        # (строка, текст, полный, ошибки, непроверенные)
         'tables': [],         # таблицы запросов
         'fields': [],         # поля запросов
@@ -574,16 +586,17 @@ def analyze(text, ctx=None, params=(), caller_context=None, self_name=None):
 
     # цепочка 'Справочники.Объект.Метод(' — вызов метода менеджера, а не
     # обращение к общему модулю: позицию имени объекта не считаем модулем
-    manager_names = {m.start(2) for m in RE_MANAGER.finditer(masked)}
+    manager_names = {m.start('member') for m in RE_MANAGER.finditer(masked)}
 
     seen_calls = set()
     for m in RE_DOTTED_CALL.finditer(masked):
         left, right = m.group(1), m.group(2)
-        if left.lower() in known or m.start(1) in manager_names:
+        if (left.lower() in known or left.lower() in BSL_MANAGERS
+                or m.start(1) in manager_names):
             continue
         line = lines(m.start())
         key = (left.lower(), right.lower())
-        if key in seen_calls:
+        if not all_sites and key in seen_calls:
             continue
         seen_calls.add(key)
         if ctx is None:
@@ -594,21 +607,24 @@ def analyze(text, ctx=None, params=(), caller_context=None, self_name=None):
             state = _check_common_method(ctx, module, right, caller_context,
                                          report)
             report['modules'].append((module['name'], right, line, state))
-        elif left.lower() not in BSL_MANAGERS \
-                and left.lower() not in PLATFORM_GLOBALS:
+        elif left.lower() not in PLATFORM_GLOBALS:
             report['unknown'].append((left, right, line))
 
     seen_meta = set()
     for m in RE_MANAGER.finditer(masked):
-        manager, name = m.group(1), m.group(2)
+        manager, name = m.group('manager', 'member')
         # 'Обработки', 'Отчеты', 'Константы', 'Задачи' — обычные имена переменных:
         # локальное имя не обращение к менеджеру метаданных (как и в цикле выше)
-        if manager.lower() in known:
+        if m.group('prefix') or manager.lower() in known:
             continue
-        key = (manager.lower(), name.lower())
-        if key in seen_meta:
+        is_call = m.group('call') is not None
+        key = (manager.lower(), name.lower(), is_call)
+        if not all_sites and key in seen_meta:
             continue
         seen_meta.add(key)
+        if is_call:
+            report['manager_calls'].append((manager, name, lines(m.start())))
+            continue
         path = ctx.resolve_manager(manager, name) if ctx else None
         report['metadata'].append((manager, name, lines(m.start()), path))
 

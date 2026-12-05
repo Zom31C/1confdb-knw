@@ -214,7 +214,7 @@ def test_close_all_releases_db_files(tmp_path_factory, tmp_path):
     syntax = tmp_path / 'syntax.db'
     conn = sqlite3.connect(str(syntax))
     conn.execute('CREATE TABLE topics(id INTEGER PRIMARY KEY, parent_id'
-                 ' INTEGER, name_ru TEXT, name_en TEXT)')
+                 ' INTEGER, name_ru TEXT, name_en TEXT, kind TEXT)')
     conn.commit()
     conn.close()
     server.attach_syntax_db(str(syntax))
@@ -260,6 +260,24 @@ def test_methods(tmp_path_factory):
     outline = _call(server, 'module_outline',
                     path='Catalog/Справочник1')['content'][0]['text']
     assert 'Процедура Тест()' in outline
+
+
+def test_get_method_body_only(tmp_path_factory):
+    server = _server(tmp_path_factory)
+    args = dict(path='Catalog/Справочник1', code_name='obj', name='Тест')
+    body = 'Процедура Тест()\r\n\tСообщить("тело:");  \r\n\r\nКонецПроцедуры'
+    with sqlite3.connect(server.dbs[server.active]['path']) as conn:
+        conn.execute("UPDATE method SET body=? WHERE name='Тест'", (body,))
+    for db_args in ({}, {'db': server.active}):
+        result = _call(server, 'get_method', **args, **db_args, body_only=True)
+        assert result == {'content': [{'type': 'text', 'text': body}]}
+    card = _call(server, 'get_method', **args)['content'][0]['text']
+    assert card.startswith('=== база') and card.endswith('тело:\n' + body)
+    for invalid in ({'db': '*'}, {'group': '*'}, {'name': 'НетМетода'},
+                    {'path': 'Catalog/НетОбъекта'}):
+        result = _call(server, 'get_method', **dict(args, **invalid), body_only=True)
+        assert result.get('isError')
+    server.close_all()
 
 
 def test_check_and_sql(tmp_path_factory):
@@ -453,6 +471,24 @@ def test_check_syntax_semantic_boundaries(tmp_path_factory):
     assert 'методов:' in resp
     assert 'динамических Вычислить/Выполнить' in resp
     assert 'платформенный API' in resp
+
+
+def test_check_syntax_argument_coverage(tmp_path_factory):
+    server = _server(tmp_path_factory)
+    code = ('Процедура П()\n'
+            '  НетПроцедуры();\n'
+            '  ОбщийМодул1.Экспортная(1);\n'
+            '  ОбщийМодуль1.Экспортная(1);\n'
+            '  ОбщийМодуль1.Экспортная();\nКонецПроцедуры')
+    out = _call(server, 'check_syntax', text=code, semantic=True)['content'][0]['text']
+    assert '5:3 [ERROR] ArgumentCountMismatch' in out and 'Парам' in out
+    assert 'проверено 2, пропущено 2' in out
+    assert 'НетПроцедуры() (строка 2)' in out
+    assert 'ОбщийМодул1.Экспортная() (строка 3)' in out
+    assert 'существование локальной процедуры' in out and 'Опечатка' in out
+    plain = _call(server, 'check_syntax', text=code)['content'][0]['text']
+    assert 'ArgumentCountMismatch' not in plain
+    server.close_all()
 
 
 def test_check_syntax_file_path_allowlist(tmp_path_factory, tmp_path,
@@ -783,6 +819,9 @@ def test_outdated_base_is_asked_to_rebuild(tmp_path_factory):
         assert 'no such' not in text and 'DB_SCHEMA' not in text, text
 
     # управление базами работает и вместо паспорта конфигурации называет ревизию
+    raw = _call(server, 'get_method', path='Catalog/Справочник1', code_name='obj',
+                name='Тест', body_only=True)
+    assert raw.get('isError') and 'база устарела' in raw['content'][0]['text']
     listed = _text(server, 'db_list')
     assert f'схема {SCHEMA_VERSION - 1} — устарела' in listed
     assert f'сервер ждёт {SCHEMA_VERSION}' in listed
@@ -1090,6 +1129,43 @@ def test_method_dependencies(tmp_path_factory):
     assert 'Справочник.Справочник1' in out      # таблица запроса из кода
     assert 'Справочник1.СсылкаАтрибут' in out   # поле запроса
     assert 'ошибок 0' in out
+
+
+def test_method_dependencies_manager_calls(tmp_path_factory, tmp_path):
+    server = _server(tmp_path_factory)
+    body = ('Процедура Тест()\n'
+            '    А = Документы.ТипВсеСсылки();\n'
+            '    Б = документы.типвсессылки ();\n'
+            '    В = Документы.ТипВсеСсылки;\n'
+            '    Г = Документы.ТипВсеСсылк();\n'
+            '    Д = Справочники.Справочник1.НайтиПоКоду("1");\n'
+            '    Е = Метаданные.Документы.Содержит(А);\n'
+            'КонецПроцедуры')
+    with sqlite3.connect(next(iter(server.dbs.values()))['path']) as conn:
+        conn.execute("UPDATE method SET body=? WHERE name='Тест'", (body,))
+    args = dict(path='Catalog/Справочник1', code_name='obj', name='Тест')
+    offline = _call(server, 'method_dependencies', **args)['content'][0]['text']
+    assert 'Документы.ТипВсеСсылки() — не проверено' in offline
+
+    syntax = tmp_path / 'syntax.db'
+    with sqlite3.connect(syntax) as conn:
+        conn.execute('CREATE TABLE topics(id INTEGER PRIMARY KEY, parent_id INTEGER,'
+                     ' name_ru TEXT, name_en TEXT, kind TEXT)')
+        conn.executemany('INSERT INTO topics VALUES (?, ?, ?, ?, ?)', [
+            (1, None, 'ДокументыМенеджер', None, 'type'),
+            (2, 1, 'ТипВсеСсылки', 'AllRefsType', 'method'),
+            (3, None, 'СправочникиМенеджер', None, 'type'),
+            (4, 3, 'ТипВсеСсылк', None, 'method'),
+        ])
+    server.attach_syntax_db(str(syntax))
+    out = _call(server, 'method_dependencies', **args)['content'][0]['text']
+    assert 'Документы.ТипВсеСсылки() — метод платформы, syntax_card(id=2)' in out
+    assert out.count('syntax_card(') == 1
+    assert 'Содержит' not in out
+    assert 'Документы.ТипВсеСсылк() — метод не найден в справке этого менеджера' in out
+    assert 'Документы.ТипВсеСсылки -> НЕ НАЙДЕНО' in out  # обращение без скобок
+    assert 'Справочники.Справочник1 -> Справочник.Справочник1' in out
+    server.close_all()
 
 
 def test_method_result_schema(tmp_path_factory):
@@ -3320,6 +3396,37 @@ def test_config_diff_summary_label_module_count(tmp_path_factory):
     assert 'Объекты с изменившимся количеством модулей' in out
     assert 'Изменённых объектов:' not in out
     server.close_db()
+
+
+def test_config_diff_json_pins_paginated_snapshots(tmp_path_factory):
+    main_db, ext_db = _two_dbs(tmp_path_factory)
+    with sqlite3.connect(main_db) as conn:
+        conn.execute('UPDATE source SET file_sha256=?', ('a' * 64,))
+    with sqlite3.connect(ext_db) as conn:
+        conn.execute('UPDATE source SET file_sha256=?, skipped_objects=1', ('b' * 64,))
+        conn.execute("UPDATE method SET body=body || '\n// правка' WHERE name='Тест'")
+    server = McpServer([main_db, ext_db])
+    args = dict(db_left='основная', db_right='расширение', mode='detailed', limit=1)
+    expect = {'основная': 'aaaa', 'расширение': 'bbbb'}
+    page = json.loads(_call_ok(server, 'config_diff', **args, format='json', expect=expect))
+    assert page['status'] == 'incomplete'
+    assert page['source']['file_sha256'] == 'a' * 64
+    assert page['data']['db_right']['source']['skipped_objects'] == 1
+    assert page['completeness']['next_offset'] == 1
+    assert page['data']['items'][0]['path'] == 'Catalog/Справочник1'
+    assert page['data']['items'][0]['sections'] == {'methods': 1}
+    text = _call_ok(server, 'config_diff', **args, offset=1)
+    assert 'показано 2–2' in text and 'это все результаты' in text
+    text = _call_ok(server, 'config_diff', **args, offset=100)
+    assert 'offset=100 за пределами списка' in text
+    with sqlite3.connect(ext_db) as conn:
+        conn.execute('UPDATE source SET file_sha256=?', ('c' * 64,))
+        conn.execute("UPDATE meta_attribute SET type_str='Число' WHERE name='СсылкаАтрибут'")
+    bad = _call(server, 'config_diff', **args, expect=expect)
+    assert bad.get('isError') and 'снимок не соответствует ожидаемому' in bad['content'][0]['text']
+    page = json.loads(_call_ok(server, 'config_diff', **args, format='json'))
+    assert page['data']['items'][0]['sections'] == {'attrs': 1, 'methods': 1}
+    server.close_all()
 
 
 def test_check_syntax_schema_documents_scenarios(tmp_path_factory):

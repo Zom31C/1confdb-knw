@@ -249,6 +249,16 @@ def load_name_cache(conn):
         ' WHERE name_ru IS NOT NULL OR name_en IS NOT NULL').fetchall()
 
 
+def manager_method_cards(conn):
+    """Карточки методов менеджеров коллекций по имени типа и RU/EN имени метода."""
+    rows = conn.execute(
+        "SELECT p.name_ru, m.name_ru, m.name_en, m.id FROM topics p "
+        "JOIN topics m ON m.parent_id=p.id WHERE p.kind='type' "
+        "AND p.name_ru LIKE '%Менеджер' AND m.kind='method'")
+    return {(owner.lower(), name.lower()): tid
+            for owner, ru, en, tid in rows for name in (ru, en) if name}
+
+
 def fetch_brief(conn, ids):
     """Краткие строки для списка id (для печати результатов)."""
     if not ids:

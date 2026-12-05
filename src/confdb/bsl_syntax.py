@@ -54,6 +54,7 @@ API:
 Координаты в диагностике — 1-нумерация (строка, колонка), как в method.line_start.
 """
 import re
+from bisect import bisect_left
 
 __all__ = ['Diagnostic', 'ParseResult', 'Token', 'analyze', 'check_text', 'lex',
            'MAX_DIAGNOSTICS']
@@ -1006,8 +1007,9 @@ class Parser:
     восстановление пропуском строки). Собирает объявления и события для
     будущих семантических проверок."""
 
-    def __init__(self, tokens):
+    def __init__(self, tokens, branch_lines=()):
         self.tokens = tokens
+        self.branch_lines = branch_lines
         self.pos = 0
         self.loop_depth = 0
         self.result = ParseResult()
@@ -1020,6 +1022,10 @@ class Parser:
         if i >= len(self.tokens):
             return self.tokens[-1]
         return self.tokens[i]
+
+    def branches_between(self, start, end):
+        i = bisect_left(self.branch_lines, start)
+        return i < len(self.branch_lines) and self.branch_lines[i] <= end
 
     def error(self, message, tok=None, code='ParseError'):
         if tok is None:
@@ -1148,6 +1154,7 @@ class Parser:
         else:
             self.error('ожидалось «(» после имени метода', self.peek())
             self._resync_sub()
+        conditional_params = self.branches_between(t.line, self.tokens[self.pos - 1].line)
         is_export = False
         if self.peek().kind == EXPORT:
             self.pos += 1
@@ -1155,6 +1162,7 @@ class Parser:
         if self.peek().kind == SEMI:   # послабление: ';' после заголовка
             self.pos += 1
         self.sub_locals = []
+        event_start = len(self.result.events)
         self.code_block()
         end_line = self.peek().line
         closer = ENDPROC if t.kind == PROC else ENDFUNC
@@ -1177,11 +1185,13 @@ class Parser:
             'is_export': is_export,
             'is_async': is_async,
             'params': params,
+            'conditional_params': conditional_params,
             'directives': dirs,
             'annotations': anns,
             'line_start': t.line,
             'line_end': end_line,
             'locals': locals_,
+            'event_span': (event_start, len(self.result.events)),
         })
 
     def _resync_sub(self):
@@ -1468,10 +1478,17 @@ class Parser:
         Возвращает (закончился_вызовом, недописанное_обращение)."""
         called = False
         incomplete = False
+        direct = True
         while True:
             t = self.peek()
             if t.kind == LPAREN:
-                self.call_args()
+                args = self.call_args()
+                if direct and len(parts) <= 2 and all(parts):
+                    if self.branches_between(first_tok.line, self.tokens[self.pos - 1].line):
+                        args = None
+                    self.result.events.append(('call_args', tuple(parts), args,
+                                               first_tok.col, first_tok.line))
+                direct = False  # следующие члены принадлежат результату вызова
                 called = True
             elif t.kind == DOT:
                 self.pos += 1
@@ -1500,10 +1517,12 @@ class Parser:
         return called, incomplete
 
     def call_args(self):
+        """Присутствие значения в каждой позиции, включая пустые после запятых."""
         self.pos += 1  # (
         if self.peek().kind == RPAREN:
             self.pos += 1
-            return
+            return ()
+        slots = []
         while True:
             t = self.peek()
             if t.kind == EOF or t.kind in BLOCK_STOP:
@@ -1511,12 +1530,15 @@ class Parser:
                 return
             if t.kind == RPAREN:
                 self.pos += 1
-                return
+                slots.append(False)
+                return tuple(slots)
             if t.kind == COMMA:      # пропущенный (пустой) параметр
+                slots.append(False)
                 self.pos += 1
                 continue
             before = self.pos
             self.expression()
+            slots.append(True)
             if self.pos == before:
                 self.pos += 1        # прогресс после уже сообщённой ошибки
             t2 = self.peek()
@@ -1525,7 +1547,7 @@ class Parser:
                 continue
             if t2.kind == RPAREN:
                 self.pos += 1
-                return
+                return tuple(slots)
             self.error('ожидалось «,» или «)» в аргументах вызова', t2)
             if t2.kind == EOF or t2.kind in BLOCK_STOP:
                 return
@@ -1631,7 +1653,8 @@ def analyze(text):
     """Полный разбор: ParseResult (диагностика, методы, переменные, события)."""
     tokens, diags = lex(text)
     filtered, pp_diags = validate_preprocessor(tokens)
-    parser = Parser(filtered)
+    branches = [t.line for t in tokens if t.kind in (PP_IF, PP_ELSIF, PP_ELSE, PP_ENDIF)]
+    parser = Parser(filtered, branches)
     result = parser.run()
     all_diags = diags + pp_diags + result.diags
     all_diags.sort(key=lambda d: (d.line, d.col))

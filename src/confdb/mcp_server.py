@@ -596,6 +596,7 @@ def _db_meta(server, db=None):
         'source': {
             'file_sha256': src.get('file_sha256') or '',
             'extracted_at': src.get('created'),
+            'skipped_objects': src.get('skipped_objects', 0),
         },
     }
 
@@ -638,11 +639,11 @@ CONFIGURATION GROUPS: a group bundles related databases (main configuration + ex
 EXPLICIT TARGET RULE: when MORE THAN ONE base OR more than one group is open, ALWAYS name the target explicitly in every data tool — db=<alias> for one base, group=<name> for one group, db='*' / group='*' for all of them. Do NOT rely on the active base: it is only a convenience default for a SINGLE configuration (within a group the active base is the main .cf configuration, not an extension) and it never covers the other open bases or groups. db_list / group_list show what is open — when several are open, read the alias/group from there and pass it. Only when exactly one base is open may you omit db/group.
 A base that cannot answer does NOT sink a fan-out call (group=<name>, group='*', db='*'): its own section carries 'ошибка [КАТЕГОРИЯ]: …' — DB_LOCKED is transient, the same call may pass on a retry — while the other bases answer normally, and the answer ends with 'баз с ошибкой N из M: <aliases>' so a partial answer is never read as a complete one. The call is marked isError only when EVERY base refused; then the per-base sections are still there to show what broke where.
 
-DATABASE IDENTIFIER: every tool response includes a header line identifying the source database and, when the base belongs to a group, the group: '=== группа <имя> / база <алиас> (<путь>) ===' (a base in several groups prints all of them: '=== группы A, B / база …'). Read it before trusting a result: it says which configuration the answer came from. This lets you compare configurations (e.g. standard vs customized) or understand which base contains a method (main configuration vs extension). Use db='*' to query all bases at once and compare results side-by-side.
+DATABASE IDENTIFIER: get_method(body_only=true) returns just the stored source for one database. The regular database reports include a header line identifying the source database and, when the base belongs to a group, the group: '=== группа <имя> / база <алиас> (<путь>) ===' (a base in several groups prints all of them: '=== группы A, B / база …'). Read it before trusting a result: it says which configuration the answer came from. This lets you compare configurations (e.g. standard vs customized) or understand which base contains a method (main configuration vs extension). Use db='*' to query all bases at once and compare results side-by-side.
 
 PAGING SEARCH RESULTS: find_objects, find_field, find_methods, find_skd, find_xdto, refs_of, role_rights and object_rights return ONE PAGE of their hits — limit is the page size (1..200), offset is how many hits of the SAME search to skip. Every answer ends with a paging line: '… всего найдено N; показано a–b; есть ещё K — следующий вызов с offset=b' (total hit count, the range shown, how many are left and the offset to pass for the next page); when the page holds everything it says 'это все результаты' instead. The order of hits is stable, so consecutive pages never overlap or skip — to read further, call the same tool with the printed offset. Do NOT raise limit to 200 and do not narrow the mask just to fit one answer: page. find_xdto counts matching types and properties as one list (types first, then properties) and names both counts; refs_of pages each of its two lists with the same offset; role_rights pages the targets of a role and object_rights pages the roles touching an object.
 
-COMPARING BASES: compare_object(path, db_left, db_right) diffs ONE object between two open bases in a single call — attributes and their types, tabular sections, register dimensions/resources, forms and commands, modules, methods (signature, directives, body), SKD queries. Use it for standard-vs-customized or release-to-release analysis instead of fetching two passports and diffing them by hand. extension_diff(extension_db, base_db, base_db_new?) answers the task-level question 'what does this extension do': new objects (carrying the extension name prefix), borrowed objects, the attributes it adds, its external dependencies, and the INTERCEPT MATRIX — extension method → directive (&Вместо replaces the target, &После/&Перед insert code around it, &ИзменениеИКонтроль changes it under control) → target method in the main configuration; with base_db_new (another release of the main configuration) every row also names whether the TARGET changed between the two releases, own methods and missing targets separately. configuration_info says WHICH configuration and release a base holds and WHAT KIND of file it came from — .cf configuration, .cfe extension, .epf external data processor, .erf external report (name, version, compatibility mode, source file, build date); db_list repeats the kind and the version in one line per open base. These three take explicit base aliases (db_left/db_right, extension_db/base_db), not the db parameter, and db='*' does not apply to them.
+COMPARING BASES: config_diff(db_left, db_right, mode="detailed") lists added, removed, changed and renamed objects across two releases. Page with limit/offset and use format="json" to automate the audit. Set expect={alias: source SHA-256 or prefix} to pin the input files. Use the returned paths in compare_object to see changed fields, forms, code and SKD. Use method_diff to inspect a signature and body, including parameter passing mode. extension_diff(extension_db, base_db, base_db_new) reports target availability per release, changed target declarations, changed borrowed objects and affected direct call sites. configuration_info and db_list identify the source kind and release. The comparison tools take explicit aliases for the input bases.
 
 REGISTERS: object_card of a РегистрСведений/РегистрНакопления lists Измерения (dimensions — they form the record key), Ресурсы (resources — the stored values) and Реквизиты (attributes) as SEPARATE groups, plus Периодичность and Режим записи (независимый / подчинение регистратору). Before writing СрезПоследних or joining a register, check whether the field you rely on is a dimension: only dimensions guarantee one row per key. A periodicity code that could not be decoded is shown as the raw code, never as a guessed name.
 
@@ -822,6 +823,7 @@ class McpServer:
         self.active = None
         self.groups = {}   # имя_группы -> [алиас1, алиас2, ...]
         self.active_group = None
+        self._config_comparison_cache = None
         self.syntax = None  # база синтакс-помощника: {'path','conn',…} или None
         # сериализация вызовов: см. _synchronized
         self._lock = threading.RLock()
@@ -1942,8 +1944,35 @@ class McpServer:
         return '\n'.join(out)
 
     # -- сравнение двух баз --------------------------------------------------
+    def _comparison_meta(self, aliases, expect):
+        if expect is not None and not isinstance(expect, dict):
+            raise UserError('expect должен быть словарём {алиас: SHA-256 или префикс}')
+        meta = {alias: _db_meta(self, alias) for alias in aliases}
+        names = {alias.lower(): alias for alias in aliases}
+        for key, want in (expect or {}).items():
+            alias = names.get(str(key).lower())
+            if alias is None:
+                raise UserError(f'база «{key}» из expect не участвует в сравнении')
+            if not isinstance(want, str) or not re.fullmatch(r'[0-9a-fA-F]{1,64}', want):
+                raise UserError(f'база «{alias}»: ожидается SHA-256 или его префикс')
+            note = self._sha_note(alias, want)
+            if note:
+                raise UserError(f'база «{alias}»: {note}')
+        return meta
+
+    @staticmethod
+    def _comparison_notes(meta):
+        lines, incomplete = [], []
+        for alias, entry in meta.items():
+            source = entry['source']
+            lines.append(f'  {alias} — ' + sha_line(source['file_sha256']))
+            if source['skipped_objects']:
+                incomplete.append(f'Неполная база «{alias}». При извлечении пропущено '
+                                  f'объектов {source["skipped_objects"]}.')
+        return lines + incomplete, incomplete
+
     def compare_object(self, path, db_left, db_right, path_right=None,
-                       limit=100, offset=0, format='text'):
+                       limit=100, offset=0, format='text', expect=None):
         """Различия одного объекта в двух базах знаний.
 
         Различия — структурированные элементы DiffItem со стабильными id
@@ -1953,11 +1982,14 @@ class McpServer:
         """
         left_alias = self._alias(db_left)
         right_alias = self._alias(db_right)
-        left_path = self.resolve_path(path, left_alias)
-        right_path = (self.resolve_path(path_right, right_alias)
-                      if path_right else left_path)
-        left = compare.object_snapshot(self.conn(left_alias), left_path)
-        right = compare.object_snapshot(self.conn(right_alias), right_path)
+        conn_l, conn_r = self.conn(left_alias), self.conn(right_alias)
+        with compare.read_snapshots(conn_l, conn_r):
+            meta = self._comparison_meta((left_alias, right_alias), expect)
+            left_path = self.resolve_path(path, left_alias)
+            right_path = self.resolve_path(path_right or path, right_alias)
+            left = compare.object_snapshot(conn_l, left_path)
+            right = compare.object_snapshot(conn_r, right_path)
+        notes, incomplete = self._comparison_notes(meta)
         limit, offset = page_limit(limit), page_offset(offset)
         title = ru_path(left_path if left else right_path) or path
         items = (compare.compute_diff(left, right, left_alias, right_alias,
@@ -1968,8 +2000,7 @@ class McpServer:
         page = items[offset:end]
 
         if format == 'json':
-            meta_l = _db_meta(self, left_alias)
-            meta_r = _db_meta(self, right_alias)
+            meta_l, meta_r = meta[left_alias], meta[right_alias]
             data = {
                 'object': {'title': title,
                            'path_left': left_path, 'path_right': right_path},
@@ -1980,12 +2011,12 @@ class McpServer:
                            'kind': it.kind, 'description': it.description}
                           for it in page],
             }
-            status = 'ok'
+            status = 'incomplete' if incomplete else 'ok'
             completeness = {'total': total, 'shown': len(page),
                             'offset': offset,
                             'next_offset': end if end < total else None}
             if left is None and right is None:
-                status = 'error'
+                status = 'incomplete' if incomplete else 'error'
                 data['error'] = (f'объект не найден ни в базе «{left_alias}», '
                                  f'ни в базе «{right_alias}»')
                 completeness = {}
@@ -1994,14 +2025,15 @@ class McpServer:
             elif right is None:
                 data['only_in'] = left_alias
             env = _json_envelope('compare_object', meta_l, data,
-                                 status=status, completeness=completeness)
+                                 status=status, completeness=completeness,
+                                 limits=incomplete)
             return json.dumps(env, ensure_ascii=False, indent=2)
 
         head = [f'Сравнение объекта: {title}',
                 f'  {left_alias}: {self.dbs[left_alias]["path"]} '
                 f'(путь {left_path})',
                 f'  {right_alias}: {self.dbs[right_alias]["path"]} '
-                f'(путь {right_path})']
+                f'(путь {right_path})'] + notes
         if left is None and right is None:
             head.append(f'объект не найден ни в базе «{left_alias}», '
                         f'ни в базе «{right_alias}»')
@@ -2020,11 +2052,12 @@ class McpServer:
             f'{len(left["methods"])} / {len(right["methods"])}, модулей '
             f'{len(left["modules"])} / {len(right["modules"])}, запросов СКД '
             f'{len(left["skd"])} / {len(right["skd"])}')
-        head.append('Различий нет: метаданные и код объекта совпадают'
+        head.append('Различий нет в сравниваемых разделах объекта'
                     if not items else f'Различия (всего {total}):')
         return '\n'.join(head + compare.format_diff(items, limit, offset))
 
-    def method_diff(self, path, code_name, name, db_left, db_right, context=3):
+    def method_diff(self, path, code_name, name, db_left, db_right, context=3,
+                    path_right=None, code_name_right=None, name_right=None, expect=None):
         """Точное сравнение одного метода в двух базах.
 
         Объявление (параметры и значения по умолчанию, Экспорт, директивы),
@@ -2032,13 +2065,18 @@ class McpServer:
         """
         left_alias = self._alias(db_left)
         right_alias = self._alias(db_right)
-        left_path = self.resolve_path(path, left_alias)
-        right_path = self.resolve_path(path, right_alias)
-        left_row = self._method_row(left_path, code_name, name, left_alias)
-        right_row = self._method_row(right_path, code_name, name, right_alias)
+        conn_l, conn_r = self.conn(left_alias), self.conn(right_alias)
+        code_right, method_right = code_name_right or code_name, name_right or name
+        with compare.read_snapshots(conn_l, conn_r):
+            meta = self._comparison_meta((left_alias, right_alias), expect)
+            left_path = self.resolve_path(path, left_alias)
+            right_path = self.resolve_path(path_right or path, right_alias)
+            left_row = self._method_row(left_path, code_name, name, left_alias)
+            right_row = self._method_row(right_path, code_right, method_right, right_alias)
+        notes, _ = self._comparison_notes(meta)
         head = [f'Сравнение метода: {name}',
                 f'  {left_alias}: {left_path} ({code_name})',
-                f'  {right_alias}: {right_path} ({code_name})']
+                f'  {right_alias}: {right_path} ({code_right}) :: {method_right}'] + notes
         if not left_row and not right_row:
             head.append('метод не найден ни в одной базе')
             return '\n'.join(head)
@@ -2053,7 +2091,7 @@ class McpServer:
             res, left_alias, right_alias))
 
     def extension_diff(self, extension_db, base_db, base_db_new=None,
-                       limit=30):
+                       limit=30, expect=None):
         """Что делает расширение относительно основной конфигурации.
 
         base_db_new — новый релиз основной конфигурации: с ним матрица
@@ -2063,8 +2101,16 @@ class McpServer:
         ext_alias = self._alias(extension_db)
         base_alias = self._alias(base_db)
         new_alias = self._alias(base_db_new) if base_db_new else None
-        ext = self.cfg_props(ext_alias)
-        base = self.cfg_props(base_alias)
+        aliases = (ext_alias, base_alias, new_alias) if new_alias else (ext_alias, base_alias)
+        conns = [self.conn(alias) for alias in aliases]
+        with compare.read_snapshots(*conns):
+            meta = self._comparison_meta(aliases, expect)
+            ext, base = self.cfg_props(ext_alias), self.cfg_props(base_alias)
+            new_props = self.cfg_props(new_alias) if new_alias else None
+            report = compare.extension_report(
+                *conns, fmt=ru_path, prefix=ext.get('name_prefix'),
+                limit=page_limit(limit), fmt_type=ru_type_str)
+        notes, _ = self._comparison_notes(meta)
         out = []
         name = ext.get('name') or ext_alias
         extra = [text for text in (
@@ -2081,7 +2127,6 @@ class McpServer:
         out.append(f'Основная конфигурация: {base_name}{base_ver}')
         out.append(f'  база {base_alias}: {self.dbs[base_alias]["path"]}')
         if new_alias:
-            new_props = self.cfg_props(new_alias)
             new_name = new_props.get('name') or new_alias
             new_ver = (f' {new_props["version"]}'
                        if new_props.get('version') else '')
@@ -2093,49 +2138,75 @@ class McpServer:
                        f'{ext.get("root_type_ru") or ext.get("root_type")}, '
                        'а не расширение конфигурации; отчёт показывает '
                        'различия двух баз как есть')
-        out.append('')
-        out.extend(compare.extension_report(
-            self.conn(ext_alias), self.conn(base_alias),
-            self.conn(new_alias) if new_alias else None,
-            fmt=ru_path, prefix=ext.get('name_prefix'), limit=int(limit),
-            fmt_type=ru_type_str))
-        return '\n'.join(out)
+        return '\n'.join(out + notes + [''] + report)
 
-    def config_diff(self, db_left, db_right, limit=50, offset=0):
-        """Верхнеуровневое сравнение двух конфигураций (сводка различий)."""
-        left_alias = self._alias(db_left)
-        right_alias = self._alias(db_right)
-        result = compare.config_diff(
-            self.conn(left_alias), self.conn(right_alias),
-            left_alias, right_alias,
-            limit=int(limit), offset=int(offset))
+    def config_diff(self, db_left, db_right, limit=50, offset=0,
+                    mode='summary', format='text', expect=None):
+        """Сводка и постраничное сравнение состава конфигураций."""
+        if mode not in ('summary', 'detailed'):
+            raise UserError('mode должен быть summary или detailed')
+        if format not in ('text', 'json'):
+            raise UserError('format должен быть text или json')
+        left_alias, right_alias = self._alias(db_left), self._alias(db_right)
+        conns = (self.conn(left_alias), self.conn(right_alias))
+        versions = tuple(conn.execute('PRAGMA data_version').fetchone()[0] for conn in conns)
+        key = conns + versions
+        with compare.read_snapshots(*conns):
+            meta = self._comparison_meta((left_alias, right_alias), expect)
+            cached = self._config_comparison_cache if mode == 'detailed' else None
+            snapshot_versions = tuple(conn.execute('PRAGMA data_version').fetchone()[0]
+                                      for conn in conns)
+            if cached and cached[0] == key and snapshot_versions == versions:
+                summary, rows = cached[1]
+            else:
+                summary, rows = compare.configuration_changes(*conns, mode)
+        if mode == 'detailed' and versions == tuple(
+                conn.execute('PRAGMA data_version').fetchone()[0] for conn in conns):
+            self._config_comparison_cache = (key, (summary, rows))
+
+        limit, offset = page_limit(limit), page_offset(offset)
+        page = rows[offset:offset + limit]
+        end = offset + len(page)
+        notes, incomplete = self._comparison_notes(meta)
+        if format == 'json':
+            env = _json_envelope(
+                'config_diff', meta[left_alias],
+                {'mode': mode, 'db_right': meta[right_alias], 'summary': summary, 'items': page},
+                status='incomplete' if incomplete else 'ok', limits=incomplete,
+                completeness={'total': len(rows), 'shown': len(page), 'offset': offset,
+                              'next_offset': end if page and end < len(rows) else None})
+            return json.dumps(env, ensure_ascii=False, indent=2)
+
         out = [f'Сравнение конфигураций: {left_alias} ↔ {right_alias}',
-               f'  {left_alias}: {self.dbs[left_alias]["path"]}',
-               f'  {right_alias}: {self.dbs[right_alias]["path"]}',
-               '',
-               f'Объекты: {result["summary"]["objects"]}',
-               f'Реквизиты: {result["summary"]["attrs"]}',
-               f'Модули: {result["summary"]["modules"]}',
-               f'Методы: {result["summary"]["methods"]}',
-               f'СКД: {result["summary"]["skd"]}',
-               f'Только в {left_alias}: {result["summary"]["only_left"]}',
-               f'Только в {right_alias}: {result["summary"]["only_right"]}',
-               f'Объекты с изменившимся количеством модулей: {result["summary"]["changed"]}',
-               '  (сводка считает только объекты с другим числом модулей; изменения',
-               '   тел методов/реквизитов без смены числа модулей — compare_object)',
-               '']
-        if result['changed_objects']:
-            out.append('Объекты с изменившимся количеством модулей:')
-            for obj in result['changed_objects']:
-                out.append(f'  {obj["path"]} ({obj["type_ru"]}): '
-                           f'модулей {obj["modules_diff"]:+d}')
-            if result['total_changed'] > len(result['changed_objects']):
-                remaining = result['total_changed'] - len(result['changed_objects'])
-                out.append(f'… показано {len(result["changed_objects"])} из '
-                           f'{result["total_changed"]}; есть ещё {remaining} — '
-                           f'следующий вызов с offset={result["offset"] + result["limit"]}')
+               f'  {left_alias}: {meta[left_alias]["path"]}',
+               f'  {right_alias}: {meta[right_alias]["path"]}', *notes, '']
+        for label, slot in (('Объекты', 'objects'), ('Реквизиты', 'attrs'),
+                            ('Модули', 'modules'), ('Методы', 'methods'), ('СКД', 'skd')):
+            out.append(f'{label}: {summary[slot]}')
+        out.extend([f'Только в {left_alias}: {summary["only_left"]}',
+                    f'Только в {right_alias}: {summary["only_right"]}'])
+        if mode == 'summary':
+            out.append(f'Объекты с изменившимся количеством модулей: {summary["changed"]}')
+            out.append('Для поиска изменений содержимого используйте mode=detailed.')
+            for row in page:
+                out.append(f'  {row["path"]} ({row["type_ru"]}): '
+                           f'модулей {row["modules_diff"]:+d}')
         else:
-            out.append('Объектов с изменившимся количеством модулей не найдено')
+            out.append(f'Различий по объектам {len(rows)}, из них общих с изменениями '
+                       f'{summary["changed"]}, сменили путь {summary["renamed"]}.')
+            out.append('Сравнены разделы: ' + ', '.join(compare.SECTION_NAMES.values()) + '.')
+            kinds = {'added': 'добавлен', 'removed': 'удалён', 'renamed': 'путь изменён',
+                     'changed': 'изменён'}
+            for row in page:
+                path = row['path'] or '(корень)'
+                if row['kind'] == 'renamed':
+                    path += f' -> {row["path_right"]}'
+                sections = ', '.join(f'{compare.SECTION_NAMES[section]} ({count})'
+                                     for section, count in row['sections'].items())
+                out.append(f'  {path} — {kinds[row["kind"]]}'
+                           + (f' [{sections}]' if sections else ''))
+            out.append('Подробности: compare_object(path, path_right, db_left, db_right).')
+        out.append(page_note(len(rows), offset, len(page), detail=' различий по объектам'))
         return '\n'.join(out)
 
     def object_tree(self, path='', depth=2, db=None):
@@ -3833,14 +3904,17 @@ class McpServer:
                     break
         return out
 
-    def get_method(self, path, code_name, name, db=None):
+    def get_method(self, path, code_name, name, db=None, body_only=False):
         row = self._method_row(path, code_name, name, db)
         if not row:
             path = self.resolve_path(path, db)
             missing = self._object_missing_note(path, db)
-            if missing:
-                return missing
-            return f'метод не найден: {path} ({code_name}) :: {name}'
+            message = missing or f'метод не найден: {path} ({code_name}) :: {name}'
+            if body_only:
+                raise UserError(message)
+            return message
+        if body_only:
+            return row[5]
         head = f'{row[0]} {row[1]}({row[2]})' + (' Экспорт' if row[6] else '')
         parts = [head]
         if row[3]:
@@ -3964,7 +4038,7 @@ class McpServer:
 
         out.append('\nМетаданные в коде:')
         if not report['metadata']:
-            out.append('  обращений к менеджерам метаданных не найдено')
+            out.append('  ссылок на объекты метаданных не найдено')
         for manager, obj, line, target in report['metadata']:
             if target:
                 shown = ru_path(target)
@@ -3994,6 +4068,19 @@ class McpServer:
                             else (' и в базах области'
                                   if scope is not None else ''))
             out.append(f'  строка {start + line - 1}: {manager}.{obj} -> {shown}')
+
+        if report['manager_calls']:
+            out.append('\nМетоды менеджеров коллекций:')
+            for manager, method, line in report['manager_calls']:
+                if self.syntax:
+                    key = (manager.lower() + 'менеджер', method.lower())
+                    tid = self.syntax['manager_methods'].get(key)
+                    status = (f'метод платформы, syntax_card(id={tid})'
+                              if tid is not None else
+                              'метод не найден в справке этого менеджера')
+                else:
+                    status = 'не проверено: синтакс-помощник не подключён'
+                out.append(f'  строка {start + line - 1}: {manager}.{method}() — {status}')
 
         out.append('\nЗапросы в коде:')
         if not report['queries']:
@@ -4565,7 +4652,7 @@ class McpServer:
             extra = [self.bsl_ctx(a) for a in self.other_aliases(db)]
             stats = {}
             sem = analyze_module(source_text, self.bsl_ctx(db),
-                                 extra_ctxs=extra, stats=stats, **sem_kwargs)
+                                 extra_ctxs=extra, stats=stats, parsed=result, **sem_kwargs)
             if sem:
                 rank = {'ERROR': 0, 'WARNING': 1, 'INFO': 2}
                 sem.sort(key=lambda d: (rank.get(d.severity, 3), d.line, d.col))
@@ -4584,6 +4671,24 @@ class McpServer:
             # не должно читаться как «проверено всё, включая динамику»
             out.append('')
             out.append('Границы семантической проверки:')
+            out.append(f"  Число аргументов в прямых вызовах: проверено "
+                       f"{stats['args_checked']}, пропущено {stats['args_skipped']}. "
+                       "Учитываются обязательные позиции и значения по умолчанию "
+                       "у локальных методов и методов общих модулей.")
+            if syn:
+                out.append('  Из-за ошибок разбора проверка аргументов пропущена.')
+            if stats['args_examples']:
+                examples = ', '.join(f'{name}() (строка {line})'
+                                     for name, line in stats['args_examples'].items())
+                out.append(f'  Вызовы с непроверенными аргументами (до 12 примеров): {examples}')
+            out.append('  Не проверено существование локальной процедуры или функции, '
+                       'если её объявления нет в переданном коде. Опечатка в имени '
+                       'общего модуля может остаться незамеченной.')
+            out.append('  Не проверяются типы аргументов. Подсчёт пропускается, '
+                       'если сигнатура неоднозначна или состав параметров либо '
+                       'аргументов зависит от препроцессора. Вызовы через цепочки '
+                       'свойств, индексы и результаты других вызовов в счётчик '
+                       'прямых вызовов не входят.')
             out.append(f"  методов: {stats.get('methods', 0)}; запросов встроенных: "
                        f"{stats.get('queries_checked', 0)} проверено, "
                        f"{stats.get('queries_skipped', 0)} пропущено "
@@ -4697,6 +4802,7 @@ class McpServer:
             pass
         self.syntax = {'path': path, 'conn': conn, 'platform': platform,
                        'names': hbk_query.load_name_cache(conn),
+                       'manager_methods': hbk_query.manager_method_cards(conn),
                        'parents': hbk_query.parents_with_children(conn)}
         return path
 
@@ -5210,6 +5316,12 @@ class Tool:
         # Поддержка групп: приоритет group > db > active_group > active
         group = args.get('group')
         db = args.get('db')
+        body_only = self.name == 'get_method' and args.get('body_only', False)
+        if not isinstance(body_only, bool):
+            raise TypeError('body_only должен быть логическим значением')
+        if body_only and (group or db == '*'):
+            raise UserError('Для body_only выберите одну базу через db=<алиас> '
+                            'или используйте активную базу.')
 
         # Инструменты управления группами не используют fan-out
         is_group_management = self.name.startswith('group_')
@@ -5285,12 +5397,14 @@ class Tool:
                 alias = server._alias(args.get(key))
                 note = server.outdated(alias)
                 if note:
+                    if body_only:
+                        raise UserError(f'{alias}: {note}')
                     return (_db_header(server, alias) + '\n' + note) if has_db \
                         else f'{alias}: {note}'
         result = call_with_retry(self.fn, server, **args)
 
         # Если у инструмента есть параметр db — добавляем заголовок с идентификатором базы
-        if has_db:
+        if has_db and not body_only:
             alias = server._alias(args.get('db'))  # разрешает None → активная база
             return _db_header(server, alias) + '\n' + result
 
@@ -5470,8 +5584,12 @@ TOOLS = [
          '(&НаСервере…), description comment and body. If the method is an '
          'event-subscription handler, the answer names the subscriptions that '
          'call it — the platform calls those, so no call site exists in code. '
-         'Use after find_methods/module_outline.',
-         _schema({'path': _STR, 'code_name': _STR, 'name': _STR, 'db': _DB, 'group': _GROUP},
+         'Use after find_methods/module_outline. For automated comparisons '
+         'set body_only=true: content[0].text is the exact stored BSL body '
+         'from declaration through EndProcedure/EndFunction. Targets one '
+         'database (active or db=<alias>); failures set isError.',
+         _schema({'path': _STR, 'code_name': _STR, 'name': _STR,
+                  'body_only': _BOOL, 'db': _DB, 'group': _GROUP},
                  ('path', 'code_name', 'name')),
          McpServer.get_method),
     Tool('find_method_context',
@@ -5631,7 +5749,8 @@ TOOLS = [
          'InvalidCharacterInFile, preprocessor #Если/#Область balance, '
          'unclosed strings/brackets); empty = correct. Add semantic=True for '
          'SEMANTIC checks resolved against this configuration: calls to '
-         'missing or non-export methods of common modules, references to '
+         'missing or non-export methods of common modules, argument counts '
+         'for uniquely resolved local and common-module calls, references to '
          'nonexistent metadata objects (Справочники.Х and friends), queries '
          'embedded in the module (syntax + tables/fields vs the DB), '
          'client-code calls to server common modules, unused local variables, '
@@ -5702,7 +5821,8 @@ TOOLS = [
          'Compare ONE metadata object between two open knowledge bases in a '
          'single call: presence, attributes and their types, tabular sections, '
          'register dimensions/resources, forms and commands, modules, methods '
-         '(signature, directives, body), SKD queries. Use it for a standard vs '
+         '(signature, directives, body), SKD queries, and extracted form '
+         'attributes, commands, parameters and event handlers. Use it for a standard vs '
          'a customized configuration, or for the same object in two releases. '
          'db_left/db_right are aliases from db_list (NOT the db parameter); '
          'path_right is needed only when the object is named differently in '
@@ -5710,31 +5830,41 @@ TOOLS = [
          '(section:key), paged by limit/offset: the footer names the total, '
          'the shown range and the next offset, so the full list is always '
          'readable. format="json" returns the same items with completeness '
-         'counters in the standard envelope.',
+         'counters in the standard envelope. expect={alias: source SHA-256 or '
+         'prefix} pins the source files during drill-down.',
          _schema({'path': _STR, 'db_left': _STR, 'db_right': _STR,
                   'path_right': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
-                  'format': _FORMAT},
+                  'format': _FORMAT, 'expect': {'type': 'object'}},
                  ('path', 'db_left', 'db_right')),
          McpServer.compare_object),
     Tool('method_diff',
          'Точное сравнение ОДНОГО МЕТОДА в двух базах: объявление (параметры и '
-         'значения по умолчанию, Экспорт, директивы), исполняемый текст '
+         'значения по умолчанию, Знач, Экспорт, директивы), исполняемый текст '
          '(unified diff с номерами строк модуля и контекстом обеих сторон), '
          'комментарии и форматирование — ОТДЕЛЬНЫЕ разделы. Комментарии и '
          'пробелы вне строковых литералов изменением не считаются; литералы и '
          'препроцессор сохраняются. Добавление только Экспорт не считается '
          'изменением исполняемого тела. Используйте после compare_object для '
-         'детального анализа изменённого метода.',
+         'детального анализа изменённого метода. Для переименованных или '
+         'перемещённых методов задайте path_right, code_name_right или name_right. '
+         'expect={алиас: SHA-256} закрепляет исходники.',
          _schema({'path': _STR, 'code_name': _STR, 'name': _STR,
-                  'db_left': _STR, 'db_right': _STR, 'context': _INT},
+                  'db_left': _STR, 'db_right': _STR, 'context': _INT,
+                  'path_right': _STR, 'code_name_right': _STR, 'name_right': _STR,
+                  'expect': {'type': 'object'}},
                  ('path', 'code_name', 'name', 'db_left', 'db_right')),
          McpServer.method_diff),
     Tool('config_diff',
-         'Верхнеуровневое сравнение ДВУХ КОНФИГУРАЦИЙ (сводка различий). '
-         'Показывает количество объектов, реквизитов, модулей, методов, СКД в каждой базе. '
-         'Находит объекты с изменённым количеством модулей (быстро, ~1 сек на 40k объектов). '
-         'Для детального анализа объекта используйте compare_object, для метода — method_diff.',
-         _schema({'db_left': _STR, 'db_right': _STR, 'limit': _INT, 'offset': _INT},
+         'Сравнение двух конфигураций. mode=summary (по умолчанию) показывает '
+         'общие счётчики и разницу в числе модулей у объектов. mode=detailed '
+         'выводит добавленные, удалённые и изменённые объекты, разделы с '
+         'различиями и смену пути по уникальному UUID в одной конфигурации. '
+         'Детали доступны через compare_object и method_diff. limit/offset '
+         'листают отчёт. format=json возвращает обе базы, список и следующий '
+         'offset. expect={алиас: SHA-256 или префикс} закрепляет исходники.',
+         _schema({'db_left': _STR, 'db_right': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
+                  'mode': {'type': 'string', 'enum': ['summary', 'detailed']},
+                  'format': _FORMAT, 'expect': {'type': 'object'}},
                  ('db_left', 'db_right')),
          McpServer.config_diff),
     Tool('extension_diff',
@@ -5747,11 +5877,12 @@ TOOLS = [
          '&ИзменениеИКонтроль changes it under control) → target method in '
          'the main configuration; own methods and missing targets are '
          'reported separately. Pass base_db_new (a second release of the '
-         'main configuration) and every row also says whether its TARGET '
-         'changed between the two releases — unchanged handlers stay '
-         'visibly unchanged. All arguments are aliases from db_list.',
+         'main configuration) to see target availability per object/module/method, '
+         'changes to signatures and borrowed objects, collisions with new '
+         'base objects, and extension code locations calling changed targets. '
+         'Use expect={alias: SHA-256 or prefix} to pin the input files.',
          _schema({'extension_db': _STR, 'base_db': _STR,
-                  'base_db_new': _STR, 'limit': _INT},
+                  'base_db_new': _STR, 'limit': _LIMIT, 'expect': {'type': 'object'}},
                  ('extension_db', 'base_db')),
          McpServer.extension_diff),
     Tool('configuration_info',

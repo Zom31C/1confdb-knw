@@ -85,6 +85,60 @@ def test_syntax_errors_not_in_semantic():
 
 # -- по базе (общие модули) ---------------------------------------------------
 
+def test_local_argument_positions_and_nested_calls():
+    code = ('Процедура П()\n'
+            '  Сумма(1);\n'
+            '  Сумма(, "a,b");\n'
+            '  Сумма(Сумма(1, 2), 3, 4);\n'
+            '  Сумма(1, 2, 3, 4);\n'
+            'КонецПроцедуры\n'
+            'Функция Сумма(Знач А, Б, В = "a,b")\n'
+            '  Возврат А + Б;\nКонецФункции\n'
+            'Сумма(1, 2,);')
+    stats = {}
+    found = analyze_module(code, stats=stats)
+    errors = [d for d in found if d.code == 'ArgumentCountMismatch']
+    assert [(d.line, d.col, d.severity) for d in errors] == [
+        (2, 3, 'ERROR'), (3, 3, 'ERROR'), (5, 3, 'ERROR')]
+    assert 'Б' in errors[0].message and 'А' in errors[1].message
+    assert 'позиций в вызове 4' in errors[2].message
+    assert (stats['args_checked'], stats['args_skipped']) == (6, 0)
+
+
+def test_ambiguous_and_shadowed_calls_skip_arity(tmp_path_factory):
+    ctx = _ctx(tmp_path_factory)
+    other = _ctx(tmp_path_factory)
+    code = ('Процедура П()\n  ОбщийМодуль1.Экспортная();\nКонецПроцедуры\n'
+            'Процедура К(ОбщийМодуль1)\n  ОбщийМодуль1.Экспортная();\nКонецПроцедуры')
+    stats = {}
+    found = analyze_module(code, ctx, stats=stats)
+    assert [d.line for d in found if d.code == 'ArgumentCountMismatch'] == [2]
+    assert (stats['args_checked'], stats['args_skipped']) == (1, 1)
+    analyze_module(code, ctx, extra_ctxs=[other], stats=stats)
+    assert (stats['args_checked'], stats['args_skipped']) == (0, 2)
+
+
+def test_conditional_arguments_and_chained_receiver():
+    code = ('Функция П(А)\n  Возврат А;\nКонецФункции\n'
+            'П(1).П();\n'
+            'П(\n#Если Сервер Тогда\n1,\n#КонецЕсли\n2);')
+    stats = {}
+    assert not analyze_module(code, stats=stats)
+    assert (stats['args_checked'], stats['args_skipped']) == (1, 1)
+
+
+def test_common_signature_with_default_and_repeat_calls(tmp_path_factory):
+    ctx = _ctx(tmp_path_factory)
+    key = ('общиймодуль1', 'экспортная')
+    ctx.common_methods[key] = (1, 'функция', 'Знач А, Б = "запятая, здесь"')
+    stats = {}
+    code = ('ОбщийМодуль1.Экспортная(1);\nОбщийМодуль1.Экспортная(, 2);\n'
+            'ОбщийМодуль1.Экспортная(1, 2, 3);')
+    found = analyze_module(code, ctx, stats=stats)
+    assert [d.line for d in found if d.code == 'ArgumentCountMismatch'] == [2, 3]
+    assert stats['args_checked'] == 3
+
+
 def test_missing_common_method(tmp_path_factory):
     ctx = _ctx(tmp_path_factory)
     d = analyze_module(

@@ -170,6 +170,72 @@ def test_config_diff_summary_and_changed_objects(tmp_path_factory):
     assert res['changed_objects'][0]['path'] == 'Catalog/Справочник1'
     assert res['changed_objects'][0]['modules_diff'] == 1
     assert res['total_changed'] == 1
+    reverse = compare.config_diff(conn_r, conn_l)
+    assert reverse['changed_objects'][0]['modules_diff'] == -1
+
+
+def test_detailed_diff_covers_same_counts_and_rename(tmp_path_factory):
+    left = sqlite3.connect(_db(tmp_path_factory, 'left.sqlite'))
+    right = sqlite3.connect(_db(tmp_path_factory, 'right.sqlite'))
+    for conn in (left, right):
+        conn.execute("UPDATE source SET root_type='Configuration', root_uuid='test-root'")
+    path = 'Catalog/Справочник1'
+    other = 'Catalog/НовоеИмя'
+    right.execute('UPDATE meta_object SET path=? WHERE path=?', (other, path))
+    right.execute("UPDATE method SET body=body || '\n// правка' WHERE name='Тест'")
+    right.execute("UPDATE meta_attribute SET type_str='Число' WHERE name='СсылкаАтрибут'")
+    right.execute("DELETE FROM meta_object WHERE path='Document/ЗаказПокупателя'")
+    right.execute(
+        'INSERT INTO meta_object (source_id, path, type, name, header_json) '
+        "VALUES (1, 'Catalog/Добавлен', 'Catalog', 'Добавлен', '{}')")
+    res = compare.config_diff(left, right, mode='detailed', limit=200)
+    by_path = {row['path']: row for row in res['changed_objects']}
+    rename = by_path[path]
+    assert rename['kind'] == 'renamed' and rename['path_right'] == other
+    assert rename['sections']['attrs'] == rename['sections']['methods'] == 1
+    assert rename['modules_diff'] == 0
+    assert by_path['Document/ЗаказПокупателя']['kind'] == 'removed'
+    assert by_path['Catalog/Добавлен']['kind'] == 'added'
+    right.execute("UPDATE source SET root_uuid='other-root'")
+    diff = compare.config_diff(left, right, mode='detailed', limit=200)
+    assert all(row['kind'] != 'renamed' for row in diff['changed_objects'])
+    left.close()
+    right.close()
+
+
+def test_duplicate_field_names_and_form_details(tmp_path_factory):
+    left = sqlite3.connect(_db(tmp_path_factory, 'left.sqlite'))
+    right = sqlite3.connect(_db(tmp_path_factory, 'right.sqlite'))
+    path = 'Catalog/Справочник1'
+    for conn in (left, right):
+        oid = _oid(conn, path)
+        conn.executemany('INSERT INTO meta_attribute (object_id, ord, tabular, name, type_str)'
+                         ' VALUES (?, ?, ?, ?, ?)',
+                         [(oid, 101, 'Склад', 'Код', 'Строка'),
+                          (oid, 102, 'Цены', 'Код', 'Строка')])
+    right.execute("UPDATE meta_attribute SET type_str='Число' WHERE tabular='Склад'")
+    right.execute("UPDATE meta_attribute SET type_str='Дата' WHERE tabular='Цены'")
+    form = path + '/Form/ФормаЭлемента'
+    fid = _oid(right, form)
+    for table, columns, vals in (
+            ('form_event', 'event, handler', ('ПриОткрытии', 'Открыли')),
+            ('form_attribute', 'name, type_str', ('Период', 'Дата')),
+            ('form_command', 'name, action', ('Обновить', 'Обновление')),
+            ('form_parameter', 'name, type_str', ('Данные', 'Строка'))):
+        right.execute(f'INSERT INTO {table} (form_id, ord, {columns}) VALUES (?, 99, ?, ?)',
+                      (fid, *vals))
+    def changes(p):
+        return compare.compute_diff(compare.object_snapshot(left, p),
+                                    compare.object_snapshot(right, p))
+    parent = {it.id: it for it in changes(path)}
+    assert '-> Число' in parent['attrs:Склад:Код'].description
+    assert '-> Дата' in parent['attrs:Цены:Код'].description
+    assert {'form_event', 'form_attribute', 'form_command', 'form_parameter'} <= {
+        it.section for it in parent.values()}
+    event = next(it for it in changes(form) if it.section == 'form_event')
+    assert 'ПриОткрытии' in event.description and 'Открыли' in event.description
+    left.close()
+    right.close()
 
 
 # -- точный diff метода (feedback п.2) ---------------------------------------
@@ -210,10 +276,21 @@ def test_method_compare_export_only_is_not_a_body_change():
                                  _row(body=body_r, exp=1))
     assert res['export'] == (0, 1)
     assert res['body_diff'] == []
+    assert not res['formatting_only']
     assert not res['identical']
     text = '\n'.join(compare.format_method_compare(res))
     assert 'Экспорт: не задан -> задан' in text
     assert 'Исполняемый текст: без изменений' in text
+
+
+def test_method_compare_by_value_and_inline_comment():
+    old = _row(sig='Парам', body='Процедура М(Парам)\nА = "//"; // старый\nКонецПроцедуры')
+    new = _row(sig='Знач Парам',
+               body='Процедура М(Знач Парам)\nА = "//"; // новый\nКонецПроцедуры')
+    res = compare.method_compare(old, new)
+    assert res['params']['modes'] == [('Парам', False, True)]
+    assert res['comment_lines'] == ['- // старый', '+ // новый']
+    assert not res['body_diff'] and not res['formatting_only']
 
 
 def test_method_compare_body_diff_numbers_and_single_context():
@@ -408,3 +485,35 @@ def test_intercept_matrix_changed_missing_and_control(tmp_path_factory):
     assert ctrl['control'] == 'тело +2/-1 строк'
     assert [m['target'] for m in missing] == ['НетТакого']
     assert missing[0]['directive'] == 'Перед'
+
+
+def test_extension_reports_target_availability_and_code_dependencies(tmp_path_factory):
+    old, new, ext = (sqlite3.connect(_db(tmp_path_factory, name))
+                     for name in ('old.sqlite', 'new.sqlite', 'ext.sqlite'))
+    path = 'Catalog/Справочник1'
+    missing = 'Document/ЗаказПокупателя'
+    for conn in (old, new):
+        _add_method(conn, path, 'mgr', 'Цель', 'Процедура Цель()\nКонецПроцедуры', 10)
+        _add_method(conn, path, 'obj', 'Вторая', 'Процедура Вторая()\nКонецПроцедуры', 11)
+    new.execute("UPDATE method SET signature='Знач Парам' WHERE name='Экспортная'")
+    new.execute("UPDATE method SET signature='НовыйПарам' WHERE name='Вторая'")
+    new.execute('DELETE FROM meta_object WHERE path=?', (missing,))
+    ext.execute("DELETE FROM meta_object WHERE path='CommonModule/ОбщийМодуль1'")
+    _add_method(ext, path, 'obj', 'Перехват', 'Процедура Перехват()\nКонецПроцедуры', 10,
+                dirs='&Вместо("Цель")')
+    _add_method(ext, path, 'obj', 'Вторая',
+                'Процедура Вторая()\n  ОбщийМодуль1.Экспортная(1);\nКонецПроцедуры', 11,
+                dirs='&Перед("Вторая")', start=20)
+    _add_method(ext, missing, 'obj', 'Нет', 'Процедура Нет()\nКонецПроцедуры', 12,
+                dirs='&После("Нет")')
+    items, _, missing_targets = compare.intercept_matrix(ext, old, new)
+    assert next(item for item in items if item['target'] == 'Вторая')['interface_changes'] == [
+        'параметры']
+    by_name = {item['target']: item for item in missing_targets}
+    assert by_name['Цель']['old_status'] == 'метод отсутствует'
+    assert by_name['Нет']['new_status'] == 'объект отсутствует'
+    report = '\n'.join(compare.extension_report(ext, old, new))
+    assert 'Изменения заимствованных объектов' in report and f'{missing} — отсутствует' in report
+    assert 'Вторая, строка 21 → CommonModule/ОбщийМодуль1.Экспортная' in report
+    for conn in (old, new, ext):
+        conn.close()

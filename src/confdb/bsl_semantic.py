@@ -55,6 +55,7 @@ ERROR/WARNING/INFO. Синтаксис здесь НЕ проверяется �
 Возврат (912, спорно). Для зависимостей кода есть method_dependencies.
 """
 import re
+from functools import lru_cache
 
 from .bsl_syntax import Diagnostic, analyze as syntax_analyze
 
@@ -132,10 +133,11 @@ _RE_DYNAMIC_EVAL = re.compile(r'\b(вычислить|выполнить)\s*\(',
 
 def analyze_module(text, ctx=None, extra_ctxs=(), self_module=None,
                    is_form_module=False, module_context=None,
-                   extra_scope=frozenset(), stats=None):
+                   extra_scope=frozenset(), stats=None, parsed=None):
     """Список семантических Diagnostic по тексту модуля (синтаксис не входит).
 
     :param text: полный текст модуля (как после bsl_parser.rebuild_module);
+    :param parsed: готовый разбор того же текста после проверки синтаксиса;
     :param ctx: bsl_analyzer.BslContext — для проверок по базе; None = только
         структурные проверки;
     :param extra_ctxs: контексты соседних открытых баз (расширение/EPF
@@ -157,22 +159,23 @@ def analyze_module(text, ctx=None, extra_ctxs=(), self_module=None,
         параметров, динамические Вычислить/Выполнить) для честного отчёта
         «что проверено, что осталось динамическим» (отзыв LLM 2026-11-13).
     """
-    result = syntax_analyze(text)
+    result = parsed if parsed is not None else syntax_analyze(text)
     diags = []
     diags += _unused_locals(result)
     diags += _break_continue_outside_loop(result)
     diags += _goto_usage(result)
     diags += _name_based_checks(result)
-    qstats = {}
+    coverage = {}
+    ctxs = (ctx, *extra_ctxs) if ctx is not None else ()
+    diags += _reference_checks(result, ctxs, self_module, is_form_module,
+                               extra_scope, coverage)
     if ctx is not None:
-        diags += _db_checks(result, text, ctx, tuple(extra_ctxs), self_module,
-                            is_form_module, frozenset(extra_scope))
-        diags += _query_checks(text, ctx, qstats)
+        diags += _query_checks(text, ctx, coverage)
     if stats is not None:
         stats['methods'] = len(result.methods)
         stats['db'] = ctx is not None
         stats['dynamic_eval'] = len(_RE_DYNAMIC_EVAL.findall(text))
-        stats.update(qstats)
+        stats.update(coverage)
     diags.sort(key=lambda d: (d.line, d.col))
     return diags
 
@@ -272,8 +275,66 @@ def _name_based_checks(result):
 # Ярус 2 — проверки по базе
 # ---------------------------------------------------------------------------
 
-def _all_ctxs(ctx, extra_ctxs):
-    return (ctx,) + tuple(extra_ctxs)
+def _parameters(method):
+    """По позициям: имя обязательного параметра или None для необязательного."""
+    if not method['conditional_params']:
+        return tuple(p['name'] if p['default'] is None else None
+                     for p in method['params'])
+
+
+@lru_cache(maxsize=1024)
+def _stored_parameters(signature):
+    # Тем же парсером разбираются Знач, константы и запятые внутри строк.
+    result = syntax_analyze(f'Процедура П({signature})\nКонецПроцедуры')
+    if not result.diags and len(result.methods) == 1:
+        return _parameters(result.methods[0])
+
+
+def _call_parameters(parts, locals_by_name, scope, ctxs):
+    head = parts[0].lower()
+    if len(parts) == 1:
+        return locals_by_name.get(head)
+    if head in scope:
+        return None
+    key = (head, parts[1].lower())
+    matches = [c for c in ctxs if key in c.common_methods]
+    if len(matches) == 1 and key not in matches[0].unknown_signatures:
+        return _stored_parameters(matches[0].common_methods[key][2])
+
+
+def _argument_check(event, params, stats):
+    _, parts, slots, col, line = event
+    name = '.'.join(parts)
+    if params is None or slots is None:
+        stats['args_skipped'] += 1
+        examples = stats['args_examples']
+        if len(examples) < 12:
+            examples.setdefault(name, line)
+        return None
+    stats['args_checked'] += 1
+    issues = []
+    if len(slots) > len(params):
+        issues.append(f'позиций в вызове {len(slots)}, в сигнатуре {len(params)}')
+    missing = [param for i, param in enumerate(params) if param is not None
+               and (i >= len(slots) or not slots[i])]
+    if missing:
+        issues.append('пропущены обязательные параметры: ' + ', '.join(missing))
+    if issues:
+        return Diagnostic('ArgumentCountMismatch', f'{name}(): ' + '. '.join(issues),
+                          line, col, severity='ERROR')
+
+
+def _scoped_events(result):
+    """События методов и кода инициализации модуля имеют разные области имён."""
+    top_level = []
+    end = 0
+    for method in result.methods:
+        start, stop = method['event_span']
+        top_level.extend(result.events[end:start])
+        yield method, result.events[start:stop]
+        end = stop
+    top_level.extend(result.events[end:])
+    yield None, top_level
 
 
 def _find_common_module(name, ctxs):
@@ -357,32 +418,35 @@ def _caller_context_of(m, module_context):
         return None
 
 
-def _db_checks(result, text, ctx, extra_ctxs, self_module, is_form_module,
-               extra_scope):
+def _reference_checks(result, ctxs, self_module, is_form_module, extra_scope, stats):
     from .bsl_analyzer import BSL_MANAGERS, context_conflict
-    ctxs = _all_ctxs(ctx, extra_ctxs)
     diags = []
     seen = set()          # дедуп одинаковых находок (повторные вызовы)
-    module_method_names = {m['name'].lower() for m in result.methods}
+    locals_by_name = {}
+    for m in result.methods:
+        name = m['name'].lower()
+        locals_by_name[name] = None if name in locals_by_name else _parameters(m)
     module_var_names = {v['name'].lower() for v in result.module_vars}
     extra_low = {str(x).lower() for x in extra_scope}
+    stats.update(args_checked=0, args_skipped=0, args_examples={})
 
-    for m in result.methods:
-        lo, hi = m['line_start'], m['line_end']
-        scope = set(module_var_names)
-        scope |= module_method_names
-        scope |= extra_low
-        scope |= {p['name'].lower() for p in m['params']}
-        scope |= {x.lower() for x in (m['locals'] or [])}
-        for e in result.events:
-            if e[0] == 'assign' and lo <= e[-1] <= hi:
-                for p in e[1]:
-                    if p:
-                        scope.add(p.lower())
-        caller_ctx = _caller_context_of(m, None)
+    for m, events in _scoped_events(result):
+        scope = module_var_names.union(locals_by_name, extra_low)
+        if m:
+            scope.update(p['name'].lower() for p in m['params'])
+            scope.update(x.lower() for x in m['locals'])
+        scope.update(e[1][0].lower() for e in events
+                     if e[0] == 'assign' and len(e[1]) == 1 and e[1][0])
+        caller_ctx = _caller_context_of(m, None) if m else None
 
-        for e in result.events:
-            if e[0] != 'chain' or not (lo <= e[-1] <= hi):
+        for e in events:
+            if e[0] == 'call_args':
+                params = None if result.diags else _call_parameters(
+                    e[1], locals_by_name, scope, ctxs)
+                diag = _argument_check(e, params, stats)
+                if diag:
+                    diags.append(diag)
+            if e[0] != 'chain' or not ctxs or not m:
                 continue
             parts, called, line = e[1], e[2], e[3]
             if not parts or parts[0] is None:
@@ -407,7 +471,7 @@ def _db_checks(result, text, ctx, extra_ctxs, self_module, is_form_module,
                         'MetadataObjectMissing',
                         'объект метаданных «%s.%s» не найден в этой базе%s'
                         % (head, obj,
-                           '' if extra_ctxs else ' (и в открытых рядом)'),
+                           '' if len(ctxs) > 1 else ' (и в открытых рядом)'),
                         line, 1, severity=sev))
                 continue
             info, owner = _find_common_module(head, ctxs)
