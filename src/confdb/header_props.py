@@ -187,8 +187,20 @@ def _load(header_json):
 # ---------------------------------------------------------------------------
 
 def _xml_header(header_json):
-    """Узел класса из XML-заголовка или None (это не XML)."""
-    text = header_json.lstrip() if isinstance(header_json, str) else ''
+    """Узел класса из XML-заголовка или None (это не XML).
+
+    Выгрузка хранит XML с BOM (dump.build декодирует utf-8, не utf-8-sig), а
+    str.lstrip() BOM не убирает — снимаем его явно. Без этого все адаптеры
+    выгрузки (свойства регистра, подписки, стандартные реквизиты…) молча
+    возвращали пустоту на реальных базах с BOM.
+    """
+    text = header_json.removeprefix('\ufeff').lstrip() \
+        if isinstance(header_json, str) else ''
+    # план обмена: за маркером дописан Ext/Content.xml — разбираем только XML
+    # самого объекта (состав читает exchange_plan_content отдельно)
+    cut = text.find(INCLUDE_MARKER)
+    if cut >= 0:
+        text = text[:cut].rstrip()
     if not text.startswith('<'):
         return None
     from .dump import xmlmeta
@@ -745,3 +757,160 @@ def exchange_plan_content(obj_type, header_json):
     # шаг 2: записи идут парами (uuid, флаг), последний элемент — флаг
     return [info[i] for i in range(EP_FIRST, len(info) - 1, 2)
             if is_uuid(info[i])]
+
+
+# ---------------------------------------------------------------------------
+# Стандартные реквизиты объектов (пользователь 2026-12-15): Код/Наименование/
+# Номер применяются НЕ всегда — их наличие задают свойства заголовка (длина
+# кода/наименования/номера, иерархичность, владельцы). Карточка обязана
+# показывать применимый набор: у справочника с длиной кода 0 реквизита Код
+# нет, и намёк на «Код есть всегда» вводил LLM в заблуждение.
+#
+# Позиции скаляров cf подтверждены сверкой с XML выгрузки ТОЙ ЖЕ конфигурации
+# (пара БП_РФ cf+dump: 713 справочников, 428 документов, 22 плана обмена,
+# 8 ПВХ, 3 ПВР, 9 бизнес-процессов; план счетов — templateRole (код 9, порядок 0)
+# + БП (код 8, порядок 8); задача — БП/ЗУП). Владельцы: узел [12] =
+# ['0', '<кол-во>', члены…] — 47 подчинённых справочников SmallBusinessKz,
+# состав владельцев совпал с известным (БанковскиеСчета → Организации/
+# Контрагенты/ФизическиеЛица). Узел [32] — НЕ владельцы (связи параметров
+# выбора: КассыККМ → СтруктурныеЕдиницы при пустом [12]).
+# Наборы стандартных свойств сверены с синтакс-помощником платформы
+# (карточки ПланСчетовОбъект, ПланВидовХарактеристикОбъект, …): у плана счетов
+# нет ЭтоГруппа, у плана видов расчёта нет Родителя, у бизнес-процесса нет
+# стандартного Наименования (в БП оно объявлено как обычный реквизит).
+# ---------------------------------------------------------------------------
+
+# Всегда присутствующие стандартные реквизиты типа (русские имена).
+STD_ALWAYS = {
+    'Catalog': ('Ссылка', 'ПометкаУдаления', 'Предопределенный',
+                'ИмяПредопределенныхДанных'),
+    'Document': ('Ссылка', 'Дата', 'ПометкаУдаления', 'Проведен'),
+    'ChartOfAccounts': ('Ссылка', 'Родитель', 'ВидыСубконто', 'Забалансовый',
+                        'Вид', 'ПометкаУдаления', 'Предопределенный',
+                        'ИмяПредопределенныхДанных'),
+    'ChartOfCharacteristicType': ('Ссылка', 'ТипЗначения', 'ПометкаУдаления',
+                                  'Предопределенный', 'ИмяПредопределенныхДанных'),
+    'ChartOfCalculationTypes': ('Ссылка', 'БазовыеВидыРасчета',
+                                'ВедущиеВидыРасчета', 'ВытесняющиеВидыРасчета',
+                                'ПериодДействияБазовый', 'ПометкаУдаления',
+                                'Предопределенный', 'ИмяПредопределенныхДанных'),
+    'ExchangePlan': ('Ссылка', 'ЭтотУзел', 'ДатаОбмена', 'НомерОтправленного',
+                     'НомерПринятого', 'ПометкаУдаления'),
+    'BusinessProcess': ('Ссылка', 'Дата', 'ПометкаУдаления', 'Стартован',
+                        'Завершен', 'ВедущаяЗадача'),
+    'Task': ('Ссылка', 'Дата', 'ПометкаУдаления', 'Выполнена', 'БизнесПроцесс',
+             'ТочкаМаршрута'),
+}
+
+# Позиции скаляров в cf-узле header[0][1] (подтверждены, см. выше).
+STD_CF_POS = {
+    'Catalog': {'code': 17, 'desc': 19, 'hier': 37, 'owners': 12},
+    'Document': {'num': 12},
+    'ChartOfAccounts': {'code': 22, 'desc': 23, 'order': 25},
+    'ChartOfCharacteristicType': {'code': 21, 'desc': 23, 'hier': 19},
+    'ChartOfCalculationTypes': {'code': 25, 'desc': 30},
+    'ExchangePlan': {'code': 15, 'desc': 17},
+    'BusinessProcess': {'num': 18},
+    'Task': {'num': 19, 'desc': 22},
+}
+
+# Именованные теги XML выгрузки ( Properties ) — тот же смысл.
+STD_XML_TAG = {
+    'Catalog': {'code': 'CodeLength', 'desc': 'DescriptionLength',
+                'hier': 'Hierarchical', 'owners': 'Owners'},
+    'Document': {'num': 'NumberLength'},
+    'ChartOfAccounts': {'code': 'CodeLength', 'desc': 'DescriptionLength',
+                        'order': 'OrderLength'},
+    'ChartOfCharacteristicType': {'code': 'CodeLength',
+                                  'desc': 'DescriptionLength',
+                                  'hier': 'Hierarchical'},
+    'ChartOfCalculationTypes': {'code': 'CodeLength', 'desc': 'DescriptionLength'},
+    'ExchangePlan': {'code': 'CodeLength', 'desc': 'DescriptionLength'},
+    'BusinessProcess': {'num': 'NumberLength'},
+    'Task': {'num': 'NumberLength', 'desc': 'DescriptionLength'},
+}
+
+# Условные реквизиты: ключ свойства → (имя, причина отсутствия).
+STD_CONDITIONAL = {
+    'code': ('Код', 'длина кода 0'),
+    'desc': ('Наименование', 'длина наименования 0'),
+    'num': ('Номер', 'длина номера 0'),
+    'order': ('Порядок', 'длина порядка 0'),
+}
+
+
+def standard_attributes(obj_type, header_json):
+    """Применимые стандартные реквизиты объекта: (имена, причины отсутствия).
+
+    Возвращает пару (список русских имён: ссылка, кодовые реквизиты,
+    иерархия/владелец, служебные; список строк-пояснений для отключённых
+    Код/Наименование/Номер) либо None — тип не несёт стандартных реквизитов
+    (регистры, формы, общие модули…) или заголовок не читается. None означает
+    «не определено», а не «нет»: карточка в этом случае строку не печатает
+    (лучше отсутствие, чем выдуманный набор). Иерархия/владельцы/порядок
+    пояснений не требуют — их отсутствие видно из самого списка.
+    """
+    always = STD_ALWAYS.get(obj_type)
+    if always is None:
+        return None
+    tags = STD_XML_TAG[obj_type]
+    root = _xml_header(header_json)
+    if root is not None:
+        props = _xml_props(root)
+        if props is None:
+            return None
+        vals = {}
+        for key, tag in tags.items():
+            if key == 'owners':
+                el = next((c for c in props if c.tag == 'Owners'), None)
+                vals[key] = sum(1 for c in el if c.tag == 'xr:Owner') \
+                    if el is not None else None
+            elif key == 'hier':
+                text = (_xml_text(props, tag) or '').strip()
+                vals[key] = (text == 'true') if text in ('true', 'false') else None
+            else:
+                text = (_xml_text(props, tag) or '').strip()
+                vals[key] = int(text) if text.isdigit() else None
+    else:
+        data = _load(header_json)
+        if data is None:
+            return None
+        try:
+            inner = data['header'][0][1]
+        except (KeyError, IndexError, TypeError):
+            return None
+        if not isinstance(inner, list):
+            return None
+        vals = {}
+        for key, idx in STD_CF_POS[obj_type].items():
+            if key == 'owners':
+                node = inner[idx] if len(inner) > idx else None
+                vals[key] = int(node[1]) \
+                    if isinstance(node, list) and len(node) >= 2 \
+                    and isinstance(node[1], str) and node[1].isdigit() else None
+            elif key == 'hier':
+                value = _scalar(inner, idx)
+                vals[key] = (value == '1') if value in ('0', '1') else None
+            else:
+                value = _scalar(inner, idx)
+                vals[key] = int(value) if value is not None and value.isdigit() \
+                    else None
+    if any(v is None for v in vals.values()):
+        # свойство не читается — полный набор не выдумываем
+        return None
+    names = [always[0]]          # Ссылка
+    disabled = []
+    for key in ('code', 'desc', 'num', 'order'):
+        if key not in vals:
+            continue
+        name, reason = STD_CONDITIONAL[key]
+        if vals[key] > 0:
+            names.append(name)
+        elif key != 'order':
+            disabled.append(f'без {name} — {reason}')
+    if vals.get('hier'):
+        names.extend(('Родитель', 'ЭтоГруппа'))
+    if vals.get('owners', 0) > 0:
+        names.append('Владелец')
+    names.extend(always[1:])     # служебные и специфичные для типа
+    return names, disabled

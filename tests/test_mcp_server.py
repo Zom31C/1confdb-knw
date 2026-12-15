@@ -1380,6 +1380,63 @@ def test_find_methods_path_is_a_real_filter(tmp_path_factory):
     assert 'Экспортная' in own
 
 
+def test_find_methods_path_covers_forms_and_commands(tmp_path_factory):
+    """path ищет по ВСЕМ модулям объекта: формы, команды и прочие подобъекты
+    (пользователь 2026-12-15: точный o.path=? отсекал их модули)."""
+    server = _server(tmp_path_factory)
+    db = server.dbs[server.active]['path']
+    with sqlite3.connect(db) as conn:
+        _add_method(conn, 'Catalog/Справочник1/Form/ФормаЭлемента', 'mod',
+                    'ПриОткрытииФормы', 'Сообщить("форма");', 1)
+        conn.execute(
+            "INSERT INTO meta_object (source_id, parent_id, ord, path, type,"
+            " name, type_ru, header_json)"
+            " VALUES (1, (SELECT id FROM meta_object"
+            " WHERE path='Catalog/Справочник1'), 1,"
+            " 'Catalog/Справочник1/Command/ТестКоманда', 'CatalogCommand',"
+            " 'ТестКоманда', 'Команда справочника', '{}')")
+        _add_method(conn, 'Catalog/Справочник1/Command/ТестКоманда', 'mod',
+                    'ОбработкаКоманды', 'Сообщить("команда");', 1)
+    out = _call(server, 'find_methods', mask='ПриОткрытииФормы',
+                path='Справочник.Справочник1')['content'][0]['text']
+    assert 'ПриОткрытииФормы' in out
+    out = _call(server, 'find_methods', mask='ОбработкаКоманды',
+                path='Catalog/Справочник1')['content'][0]['text']
+    assert 'ОбработкаКоманды' in out
+    # у другого объекта этих подобъектов нет — фильтр не протекает
+    out = _call(server, 'find_methods', mask='ОбработкаКоманды',
+                path='Document/ЗаказПокупателя')['content'][0]['text']
+    assert 'ничего не найдено' in out
+    server.close_db()
+
+
+def test_object_card_standard_attributes_respect_code_length(tmp_path_factory):
+    """Карточка показывает применимые стандартные реквизиты: у справочника с
+    длиной кода 0 реквизита Код нет (пользователь 2026-12-15)."""
+    from test_header_props import _cat_cf
+    server = _server(tmp_path_factory)
+    db = server.dbs[server.active]['path']
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE meta_object SET header_json=? "
+                     "WHERE path='Catalog/Справочник1'", (_cat_cf(code='3'),))
+    out = _call(server, 'object_card', path='Справочник.Справочник1',
+                sections='attrs')['content'][0]['text']
+    assert 'Стандартные реквизиты:' in out
+    assert 'Код' in out.split('Стандартные реквизиты:')[1]
+    # тот же справочник с длиной кода 0: Кода в списке нет, есть пояснение
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE meta_object SET header_json=? "
+                     "WHERE path='Catalog/Справочник1'",
+                     (_cat_cf(code='0', desc='100'),))
+    out2 = _call(server, 'object_card', path='Справочник.Справочник1',
+                 sections='attrs')['content'][0]['text']
+    std_line = next(l for l in out2.splitlines()
+                    if l.startswith('Стандартные реквизиты:'))
+    assert 'Код' not in std_line.split('(')[0]   # в списке имён Кода нет
+    assert 'без Код' in std_line and 'длина кода 0' in std_line
+    server.close_db()
+
+
 def test_sql_body_has_folds_case_itself(tmp_path_factory):
     """body_has видна модели через sql — сворачивать регистр она обязана сама.
 

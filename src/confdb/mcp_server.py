@@ -1603,6 +1603,16 @@ class McpServer:
                     out.append('Реквизиты: ' + ('; '.join(
                         f'{n}: {ru_type_str(t) or "тип не извлечён"}' for n, t in attrs)
                         if attrs else 'нет'))
+            # стандартные реквизиты платформы (Код/Наименование/Номер…): их
+            # наличие задаёт заголовок, и у объектов с длиной кода 0 реквизита
+            # Код нет — карточка показывает применимый набор (2026-12-15)
+            std = header_props.standard_attributes(row[0], row[4])
+            if std:
+                std_names, std_disabled = std
+                std_line = 'Стандартные реквизиты: ' + ', '.join(std_names)
+                if std_disabled:
+                    std_line += ' (' + '; '.join(std_disabled) + ')'
+                out.append(std_line)
         tabs = q('SELECT t.name, a.name, a.type_str FROM meta_tabular t '
                  'LEFT JOIN meta_attribute a ON a.object_id=t.object_id '
                  'AND a.tabular=t.name WHERE t.object_id=? '
@@ -4278,6 +4288,9 @@ class McpServer:
         поиск засорялся ссылками на задачи в комментариях): 'all' — везде,
         'code' — только исполняемый код, 'strings' — только строковые литералы,
         'no_comments' — код и строки, без комментариев.
+
+        path ограничивает поиск одним объектом — по ВСЕМ его модулям: сам
+        объект, его формы, команды и прочие подобъекты (пользователь 2026-12-15).
         """
         scope = (scope or 'all').lower()
         if scope not in ('all', 'code', 'strings', 'no_comments'):
@@ -4318,8 +4331,14 @@ class McpServer:
                     cond += ' AND body_has(mt.body, ?)'
                     params.append(text.lower())
         if path:
-            cond += ' AND o.path=?'
-            params.append(path)
+            # поиск в рамках объекта охватывает ВСЕ его модули: сам объект
+            # (obj/mgr/…) и подобъекты — формы, команды, макеты… (их пути
+            # начинаются с пути объекта). Спецсимволы LIKE в имени объекта
+            # экранируются, чтобы '_' не стал одиночным wildcard.
+            esc = path.replace('\\', '\\\\').replace('%', '\\%') \
+                      .replace('_', '\\_')
+            cond += " AND (o.path=? OR o.path LIKE ? ESCAPE '\\')"
+            params.extend([path, esc + '/%'])
         tables = (' FROM method mt '
                   'JOIN module m ON m.id=mt.module_id '
                   'JOIN meta_object o ON o.id=m.object_id WHERE ')
@@ -5476,7 +5495,14 @@ TOOLS = [
          "substring> filters a subscription's sources and states whether that "
          'object is in the subscription. For HTTP services the api section lists '
          'each route (verb, URL template, handler) and the module methods NOT '
-         'bound to any route.',
+         'bound to any route. The attrs section also lists the PLATFORM STANDARD '
+         'attributes that actually apply to this object (for a catalog: Ссылка, '
+         'Код, Наименование, Родитель, ЭтоГруппа, Владелец, ПометкаУдаления, '
+         'Предопределенный, ИмяПредопределенныхДанных; for a document: Номер, '
+         'Дата, Проведен…), derived from the header settings — a catalog with '
+         'code length 0 has NO Код attribute and the card says so explicitly. '
+         'Never assume Код/Наименование/Номер always exist: read them from this '
+         'line, not from general 1C knowledge.',
          _schema({'path': _STR, 'sections': _STR, 'limit': _INT, 'offset': _INT,
                   'source': _STR,
                   'db': _DB, 'group': _GROUP}, ('path',)),
@@ -5659,7 +5685,8 @@ TOOLS = [
          'common module, all uses of a field) without falling back to sql — '
          'each hit comes with its module line number and the line itself. '
          'mask and text may be combined; path narrows the search to one object '
-         '(it is a real filter now). scope narrows WHERE in the body a text hit '
+         'and ALL its modules — the object itself plus its forms, commands and '
+         'other subobjects. scope narrows WHERE in the body a text hit '
          "counts: 'all' (default), 'code' = executable code only (ignores "
          "comments AND string literals — e.g. skip task-tracker links in "
          "comments), 'strings' = string literals only, 'no_comments' = code + "
