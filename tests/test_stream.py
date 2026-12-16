@@ -82,9 +82,13 @@ def _diff_all_tables(db_a, db_b):
             "SELECT name FROM sqlite_master WHERE type='table' "
             "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
         for tbl in tables:
-            cols = [c[1] for c in c1.execute(f'PRAGMA table_info("{tbl}")')]
+            info = c1.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+            cols = [c[1] for c in info]
             sel = [c for c in cols if not (tbl == 'source' and c == 'created')]
-            q = 'SELECT ' + ','.join(f'"{c}"' for c in sel) + f' FROM "{tbl}" ORDER BY rowid'
+            # У таблиц связей и служебных таблиц FTS5 может не быть rowid.
+            pk = sorted((c[5], c[1]) for c in info if c[5])
+            order = ','.join(f'"{name}"' for _, name in pk) or 'rowid'
+            q = 'SELECT ' + ','.join(f'"{c}"' for c in sel) + f' FROM "{tbl}" ORDER BY {order}'
             assert c1.execute(q).fetchall() == c2.execute(q).fetchall(), tbl
     finally:
         c1.close()
@@ -98,6 +102,9 @@ def test_write_db_virtual_tree_parity(tmp_path):
     cf_dir = str(tmp_path / 'stage3')
     os.makedirs(cf_dir)
     make_cf_tree(cf_dir)
+    from test_mxl import MXL, PATH
+    with open(os.path.join(cf_dir, PATH, 'Template.mxl'), 'wb') as template:
+        template.write(MXL)
     db_disk = str(tmp_path / 'disk.sqlite')
     db_virt = str(tmp_path / 'virt.sqlite')
     write_db(cf_dir, db_disk, source_file='x.cf', build_fts=False, workers=1)

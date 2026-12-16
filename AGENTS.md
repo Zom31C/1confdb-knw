@@ -38,7 +38,7 @@ file and NOTICE.md — the only documentation shipped to `dist\`.
   3.10, so green tests do NOT prove 3.9 compatibility — check new syntax by eye.
 - Windows-oriented: `.bat` wrappers in repo root, venv in `.venv`. Comments, docstrings and
   user-facing text are in **Russian**.
-- Package version is `<major>.<schema revision>.<tool patch>` — now **1.16.7** (schema rev 16).
+- Package version is `<major>.<schema revision>.<tool patch>` — now **1.17.0** (schema rev 17).
   User rule (2026-11-08): the SECOND digit follows the DB schema revision
   (`writer.SCHEMA_VERSION` = `PRAGMA user_version` of built bases) and resets the last digit
   to 0; the LAST digit increments on tool improvements/fixes (MCP/CLI). Guards:
@@ -199,6 +199,8 @@ check-sync.bat                                        :: root src/tests vs the d
 in docs/details.md («Извлечение: подробности», опции `extract`).
 
 ## Database schema
+
+MXL v2: `mxl_documents`, `mxl_areas`, `mxl_parameters`, `mxl_area_parameters`, `mxl_resources`, `mxl_text` and `mxl_text_fts`. See state3 page `mxl-json-v2`.
 
 Tables: `source`, `file`, `meta_object` / `meta_attribute` / `meta_tabular`,
 `attribute_ref`, `module` / `method`, `enum_value`, `form_attribute` / `form_command` /

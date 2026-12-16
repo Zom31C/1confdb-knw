@@ -335,7 +335,7 @@ def run_update(args):
                 print(f'Ошибка: {err}', file=sys.stderr)
                 return 1
             for key in ('changed_granules', 'objects', 'modules', 'methods',
-                        'elapsed'):
+                        'mxl', 'mxl_failed', 'elapsed'):
                 value = stats.get(key)
                 if isinstance(value, list):
                     print(f'{key}: {len(value)}')
@@ -357,7 +357,7 @@ def run_update(args):
         print(f'Ошибка: {err}', file=sys.stderr)
         return 1
     for key in ('changed_granules', 'objects', 'modules', 'methods',
-                'role_rights', 'elapsed'):
+                'role_rights', 'mxl', 'mxl_failed', 'elapsed'):
         value = stats.get(key)
         if isinstance(value, list):
             print(f'{key}: {len(value)}')
@@ -405,7 +405,7 @@ def run_extract_dump(args):
         print(f'Ошибка: {err}', file=sys.stderr)
         return 1
     for key in ('objects', 'attributes', 'modules', 'methods', 'role_rights',
-                'changed_granules', 'elapsed'):
+                'mxl', 'mxl_failed', 'changed_granules', 'elapsed'):
         value = stats.get(key)
         if isinstance(value, list):
             print(f'{key}: {len(value)}')

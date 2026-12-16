@@ -429,6 +429,9 @@ class Builder:
                 self.subconto_refs.append((path, item_ord, sub_ord, ref, flags))
         # СКД: текстовый Template.xml у макета или XML внутри Template.bin
         if obj['kind'] == 'template' or obj['type'] == 'CommonTemplate':
+            declared = root is not None and xmlmeta.template_type(root) == 'SpreadsheetDocument'
+            if W.mxl.from_dump(conn, obj_id, ext, declared, self.stats):
+                return
             tmpl_xml = os.path.join(ext, 'Template.xml')
             tmpl_bin = os.path.join(ext, 'Template.bin')
             queries = xmlmeta.skd_queries_from_xml(tmpl_xml) \

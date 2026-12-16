@@ -662,6 +662,7 @@ DATABASE SCHEMA (for the sql tool; path columns store the legacy slash form 'Cat
 - attribute_ref(attribute_id, ord, uuid, object_id) — which metadata objects a field's type references (one row per member; NULL object = a generic platform type, whose uuid matches no object of this configuration). Use for joins and impact analysis ('who references X').
 - xdto_type(object_id, ord, name, kind, base, base_ns, facets, enum_values) — the types an XDTO package declares: kind is objectType, valueType (a simple/enumeration type) or typeDef (an anonymous type nested in a property); base/base_ns name the base type and the namespace it comes from; facets holds the remaining XML attributes as 'name=value; …' (maxLength, totalDigits, localName…); enum_values lists the allowed values of an enumeration type. xdto_property(type_id, object_id, ord, name, type, type_ns, lower_bound, upper_bound, nillable, form, extra, nested_type_id) — properties: lower_bound=1 = obligatory, upper_bound=-1 = a list, form = Attribute|Element, nested_type_id → an anonymous nested type, extra = the remaining attributes; type_id NULL = a property declared by the package itself, outside any type. xdto_import(object_id, ord, namespace) — the namespaces the package imports. Prefer xdto_of/find_xdto over querying these directly.
 - skd_query(object_id, ord, query) — report queries in the 1C query language (Russian keywords ВЫБРАТЬ/ИЗ/ГДЕ/СОЕДИНЕНИЕ/ОБЪЕДИНИТЬ).
+- Табличные макеты 1С — find_mxl, mxl_of. mxl_documents(id, object_id, source_format, schema_version, sha256, structure_sha256, height, column_count, document_json, original, error), mxl_areas(id, document_id, name, kind, begin_row, end_row, begin_col, end_col, column_set), mxl_parameters(id, document_id, name, kind, row_index, col_index, column_set), mxl_area_parameters(area_id, parameter_id), mxl_resources(id, document_id, sha256, data, ref), mxl_text(id, document_id, row_index, col_index, language, kind, text). Координаты с нуля. Поиск по словам через mxl_text_fts MATCH с rowid=mxl_text.id.
 - enum_value(object_id, ord, name, synonym) — enum values: name is the identifier (what Строка(Перечисление.Х.Значение) returns), synonym is the human-readable display string (NULL when absent/equal); an Enum with no rows here has no declared values. predefined(object_id, ord, parent_ord, uuid, name, code, display) — predefined elements (catalog items, chart-of-accounts accounts, characteristic-chart values) in depth-first order: parent_ord is the ord of the parent, and NULL only for the root node ('Счета'/'Элементы'), which is not an element; uuid identifies the element and is what a subconto kind points at; predefined_subconto(predefined_id, ord, uuid, kind_id, flags) — the subconto kinds of a predefined account: kind_id → the predefined element of the characteristic chart that names the kind, flags = 'Суммовой;Валютный;Количественный'; common_target(common_id, target_id) — objects a common attribute is attached to; subsystem_content — subsystem composition; source(file, created, root_type/root_name/root_uuid, file_size, file_sha256) — which .cf/.cfe/.epf the base was built from, when, and the SHA-256 of that file: equal digests identify the same source file; file.
 - form_attribute(form_id, ord, name, type_str, main_attr, saved_data) — a form's attributes (form_id → the form's meta_object.id): name is directly usable in the form module; main_attr=1 marks the main attribute (the form's owner object, or a dynamic list for list forms). form_command(form_id, ord, name, action, modifies_data) — form commands, action = the handler method in the form module. form_event(form_id, ord, event, handler) — form event handlers (handler = a method of the form module; event may be NULL for cf bases). form_parameter(form_id, ord, name, type_str, key_param) — form parameters. These are the names to resolve when reading/writing form-module code; object_card of a form prints them.
 - object_property(object_id, ord, name, value) — object link-properties: ScheduledJob name='MethodName' value='CommonModule.M.Method' (the handler the platform runs); FunctionalOption name='Location' / FunctionalOptionsParameter name='Use' (where the flag/parameter is stored); Constant/SessionParameter name='Type'; DocumentJournal name='RegisteredDocument' / Sequences name='Document' / Document name='RegisterRecord' — composition, one row per member (value = a path); Document.RegisterRecord = the registers a document posts to (which documents write to register X); CommonCommand name='CommandParameterType'; StyleItem name='Type'/'Value'; WSReference name='LocationURL'; HTTPService name='RootURL'; WebService name='Namespace'. object_card prints them.
@@ -4381,6 +4382,78 @@ class McpServer:
                        'нужного вызова — find_method_context')
         return '\n'.join(out)
 
+    def find_mxl(self, path=None, parameter=None, area=None, text=None,
+                 limit=10, offset=0, db=None):
+        """Страница макетов. Одновременные фильтры требуют связи параметра с областью."""
+        limit, offset = page_limit(limit), page_offset(offset)
+        conditions, args = [], []
+        if path:
+            path = self.resolve_path(path, db)
+            conditions.append('(o.path=? OR o.parent_id IN (SELECT id FROM meta_object WHERE path=?))')
+            args.extend((path, path))
+        if parameter and area:
+            conditions.append(
+                'EXISTS (SELECT 1 FROM mxl_parameters p JOIN mxl_area_parameters ap '
+                'ON ap.parameter_id=p.id JOIN mxl_areas a ON a.id=ap.area_id '
+                'WHERE p.document_id=d.id AND p.name=? AND a.name=?)')
+            args.extend((parameter, area))
+        elif parameter:
+            conditions.append('d.id IN (SELECT document_id FROM mxl_parameters WHERE name=?)')
+            args.append(parameter)
+        elif area:
+            conditions.append('d.id IN (SELECT document_id FROM mxl_areas WHERE name=?)')
+            args.append(area)
+        if text:
+            conditions.append('d.id IN (SELECT t.document_id FROM mxl_text_fts '
+                              'JOIN mxl_text t ON t.id=mxl_text_fts.rowid WHERE mxl_text_fts MATCH ?)')
+            args.append('"' + text.replace('"', '""') + '"')
+        sql = ' FROM mxl_documents d JOIN meta_object o ON o.id=d.object_id'
+        if conditions:
+            sql += ' WHERE ' + ' AND '.join(conditions)
+        total = self.count_of('SELECT COUNT(*)' + sql, tuple(args), db)
+        if not total:
+            return 'ничего не найдено'
+        rows = self.conn(db).execute(
+            'SELECT o.path,d.height,d.column_count,d.error' + sql +
+            ' ORDER BY o.path,d.id LIMIT ? OFFSET ?', args + [limit, offset])
+        out = [f'{ru_path(p)} — ' + (err or f'{height} × {width}')
+               for p, height, width, err in rows]
+        out.append('… ' + page_note(total, offset, len(out)))
+        return '\n'.join(out)
+
+    def mxl_of(self, path, section='parameters', limit=30, offset=0, db=None):
+        """Состав макета по пути объекта. Большой JSON и BLOB остаются в БД."""
+        path = self.resolve_path(path, db)
+        q = self.conn(db).execute
+        doc = q('SELECT d.id,d.source_format,d.height,d.column_count,d.error '
+                'FROM mxl_documents d JOIN meta_object o ON o.id=d.object_id '
+                'WHERE o.path=?', (path,)).fetchone()
+        if not doc:
+            return f'табличный макет не найден — {path}'
+        did, fmt, height, width, error = doc
+        if error:
+            return f'ошибка разбора макета {path} — {error}'
+        limit, offset = page_limit(limit), page_offset(offset)
+        sections = {
+            'parameters': ('mxl_parameters',
+                           'name,kind,row_index,col_index,'
+                           "(SELECT group_concat(a.name, ', ') FROM mxl_area_parameters l "
+                           'JOIN mxl_areas a ON a.id=l.area_id WHERE l.parameter_id=t.id)',
+                           'row_index,col_index,id'),
+            'areas': ('mxl_areas', 'name,kind,begin_row,end_row,begin_col,end_col', 'name,id'),
+            'text': ('mxl_text', 'row_index,col_index,language,kind,substr(text,1,500)', 'id'),
+        }
+        if section not in sections:
+            raise UserError('section — parameters, areas или text')
+        table, cols, order = sections[section]
+        total = q(f'SELECT COUNT(*) FROM {table} WHERE document_id=?', (did,)).fetchone()[0]
+        rows = q(f'SELECT {cols} FROM {table} t WHERE document_id=? '
+                 f'ORDER BY {order} LIMIT ? OFFSET ?', (did, limit, offset))
+        out = [f'{ru_path(path)} ({fmt}, {height} × {width}) — {section}, координаты с нуля']
+        out.extend(' | '.join(str(v) if v is not None else '—' for v in row) for row in rows)
+        out.append('… ' + page_note(total, offset, len(out) - 1))
+        return '\n'.join(out)
+
     def skd_of(self, path, db=None):
         path = self.resolve_path(path, db)
         missing = self._object_missing_note(path, db)
@@ -5705,6 +5778,18 @@ TOOLS = [
                   'fts_syntax': _BOOL,
                   'db': _DB, 'group': _GROUP}),
          McpServer.find_methods),
+    Tool('find_mxl',
+         'Найти табличные макеты 1С по владельцу или пути макета path, точным именам '
+         'parameter и area и фразе text. Параметр должен входить в указанную область.',
+         _schema({'path': _STR, 'parameter': _STR, 'area': _STR, 'text': _STR,
+                  'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP}),
+         McpServer.find_mxl),
+    Tool('mxl_of',
+         'Показать параметры и их области, границы областей или текст ячеек '
+         '(до 500 символов на запись) по пути макета из find_mxl.',
+         _schema({'path': _STR, 'section': {'type': 'string', 'enum': ['parameters', 'areas', 'text']},
+                  'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP}, ('path',)),
+         McpServer.mxl_of),
     Tool('skd_of',
          'All SKD (report) queries of an object — the best examples of how '
          'THIS configuration queries its own tables.',

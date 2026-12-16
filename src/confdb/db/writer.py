@@ -25,6 +25,7 @@ import hashlib
 from .. import __version__, rights, xdto
 from ..bsl_parser import parse_methods
 from ..v8 import helper
+from . import mxl
 
 ROOT_TYPES = ('Configuration', 'ConfigurationExtension', 'ExternalDataProcessor')
 
@@ -62,7 +63,8 @@ ROOT_TYPES = ('Configuration', 'ConfigurationExtension', 'ExternalDataProcessor'
 # прямо из .cf (cf_update.update_cf, 2026-11-16). Данные не меняются, но
 # состояние гранул есть только у баз, собранных/обновлённых ревизией 15+.
 # 16 — source.skipped_objects: число пропусков при декодировании с --skip-errors.
-SCHEMA_VERSION = 16
+# 17 — табличные макеты MXL JSON v2, ресурсы, области, параметры и поиск.
+SCHEMA_VERSION = 17
 
 _UPDATE_INDEXES = (
     'CREATE INDEX IF NOT EXISTS ix_role_right_tabular ON role_right(target_tabular_id)',
@@ -1553,6 +1555,7 @@ CREATE TABLE cf_granule (
     sha256 TEXT NOT NULL
 );
 """
+SCHEMA += mxl.SCHEMA
 SCHEMA += '\n'.join(sql + ';' for sql in _UPDATE_INDEXES)
 
 TEXT_KINDS = ('bsl', 'html', 'htm', 'txt', 'json', 'xml', 'css', 'js')
@@ -1567,6 +1570,7 @@ TEXT_KINDS = ('bsl', 'html', 'htm', 'txt', 'json', 'xml', 'css', 'js')
 # dump_file/dump_state — только dump-путь (инкрементальное обновление).
 
 INSERT_SQL = {
+    **mxl.INSERT_SQL,
     'source':
         'INSERT INTO source (file, created, file_size, file_sha256,'
         ' extractor_version, skipped_objects) VALUES (?, ?, ?, ?, ?, ?)',
@@ -2806,6 +2810,8 @@ def _write_db_impl(dump_dir, db_path, *, source_file=None, source_sha256=None,
                 elif store_blobs:
                     data = _vbytes(full)
                     stats['files_content'] += 1
+                if object_id and ext == 'mxl':
+                    mxl.insert_document(conn, object_id, data if data is not None else _vbytes(full), stats)
                 if object_id and ext == 'bin':
                     skd = _extract_skd_queries(full)
                     if skd:

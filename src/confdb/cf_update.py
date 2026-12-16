@@ -202,6 +202,8 @@ def _write_changed_files(conn, dirs, rel_by_dir, objects, infos, path_id,
                 data = W._read_text(full).encode('utf-8')
             elif store_blobs:
                 data = W._vbytes(full)
+            if obj_id and ext == 'mxl':
+                W.mxl.insert_document(conn, obj_id, data if data is not None else W._vbytes(full), stats)
             if obj_id and ext == 'bin':
                 skd = W._extract_skd_queries(full)
                 if skd:

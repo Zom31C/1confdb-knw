@@ -538,7 +538,7 @@ def update_db(dump_dir, db_path, *, workers=1, rebuild_fts=None, log=print):
     finally:
         conn.close()
 
-    for key in ('objects', 'modules', 'methods', 'files',
+    for key in ('objects', 'modules', 'methods', 'files', 'mxl', 'mxl_failed',
                 'role_rights', 'role_rls_templates', 'role_rights_failed'):
         stats[key] = builder.stats.get(key, 0)
     stats['removed_granules'] = removed_granules

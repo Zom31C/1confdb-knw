@@ -356,7 +356,7 @@ confdb repos watch [--interval 300] [--once] [--all]  :: слежение (Ctrl+
 без ручной правки конфига: достаточно положить файл в `db/` рядом
 с `1confdb-knw`.
 
-41 инструмент: `find_objects`, `object_card` (паспорт объекта: реквизиты,
+43 инструмента, включая `find_mxl`, `mxl_of`, `find_objects`, `object_card` (паспорт объекта: реквизиты,
 табличные части, модули, формы и команды, ссылки; у регистров — измерения,
 ресурсы и реквизиты отдельными группами плюс периодичность и режим записи;
 применимые стандартные реквизиты платформы — см. ниже),
@@ -1372,3 +1372,49 @@ WHERE o.path = 'Document/Заказ' AND m.code_name = 'obj'
   читает TUI);
 - `tests` — тесты на малых фикстурах (`test.bat`); `_tmp` — одноразовые пробники
   (игнорируются git).
+
+### Табличные документы 1С и MXL JSON v2
+
+Схема 17 (confdb 1.17.0) требует полной пересборки старых баз. Специальные флаги
+для загрузки макетов не нужны. Поиск по ним работает и с `--no-fts`, который управляет
+внешним индексом модулей BSL. При обновлении грязной гранулы SQLite каскадно удаляет
+старые данные макета. Триггеры синхронизируют полнотекстовый индекс в той же транзакции.
+
+| Таблица | Назначение |
+|---|---|
+| `mxl_documents` | `object_id` ссылается на сам макет в `meta_object`, его владелец доступен через `parent_id`. Поля `source_format`, `schema_version`, `sha256`, `structure_sha256`, `height`, `column_count`, `document_json`, `original`, `error`. |
+| `mxl_areas` | Именованные области, вид, границы строк и колонок, раскладка колонок. |
+| `mxl_parameters` | Одно вхождение имени на ячейку и вид. Значения `kind` — `parameter`, `template`, `picture`, `detail`. |
+| `mxl_area_parameters` | Все пары `area_id` и `parameter_id`, включая пересекающиеся области. |
+| `mxl_resources` | Объекты по `document_id` и `sha256` с данными BLOB. Ссылки на библиотеку хранятся в `ref`. |
+| `mxl_text` | Локализованный текст, адрес, язык и вид. Внешний индекс FTS5 `mxl_text_fts` связан по `rowid = mxl_text.id`. |
+
+Координаты начинаются с нуля, границы включительны. В области строк или колонок
+несвязанная ось имеет границы -1. Макет хранится даже при ошибке разбора. Тогда
+поле `error` содержит причину, а `document_json` равно NULL. Исходные байты доступны
+в `original` независимо от `--store-blobs`. Хеш структуры не учитывает оформление,
+для точной проверки источника используйте `sha256`. Внешние ресурсы получают через
+`mxlbuilder from-db base.db "CommonTemplate/Счёт" layout.json`.
+
+```sql
+SELECT DISTINCT o.path, a.name, p.row_index, p.col_index
+FROM mxl_parameters p
+JOIN mxl_documents d ON d.id=p.document_id
+JOIN meta_object o ON o.id=d.object_id
+LEFT JOIN mxl_area_parameters l ON l.parameter_id=p.id
+LEFT JOIN mxl_areas a ON a.id=l.area_id
+WHERE p.name='СуммаНДС';
+
+SELECT o.path, t.row_index, t.col_index, t.text
+FROM mxl_text_fts
+JOIN mxl_text t ON t.id=mxl_text_fts.rowid
+JOIN mxl_documents d ON d.id=t.document_id
+JOIN meta_object o ON o.id=d.object_id
+WHERE mxl_text_fts MATCH '"Основание платежа"';
+```
+
+MCP `find_mxl(path=…, parameter=…, area=…, text=…)` возвращает страницу макетов.
+Имена параметров и областей точные, текст ищется как фраза без учёта регистра.
+При совместном фильтре область должна содержать искомый параметр. Вызов
+`mxl_of(path=…, section="parameters"|"areas"|"text")` показывает содержимое по частям.
+Обе команды поддерживают `limit`, `offset`, `db` и `group`.
