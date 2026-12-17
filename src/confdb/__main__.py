@@ -29,6 +29,10 @@ def build_parser():
                         '(885 МБ — 1,7 с) с отпечатком в source')
     p.add_argument('--dump', metavar='DIR', help='сохранить распакованное дерево в каталог')
     p.add_argument('--temp-dir', metavar='DIR', help='создать рабочий подкаталог внутри DIR')
+    p.add_argument('--full-forms', action='store_true',
+                   help='сохранить в базе полные Form.xml из CF/CFE/EPF через ibcmd, '
+                        'в том числе для уже собранной базы с тем же SHA-256')
+    p.add_argument('--ibcmd', help='путь к ibcmd для --full-forms')
     p.add_argument('--keep-temp', action='store_true', help='сохранить рабочий каталог со стадией 0')
     p.add_argument('--prefix', metavar='STR', help='префикс имён объектов для снятия')
     p.add_argument('--store-blobs', action='store_true',
@@ -54,12 +58,15 @@ def build_parser():
     c.add_argument('db', help='путь к базе SQLite')
 
     form = subparsers.add_parser('form-bsl', help='выгрузить макет управляемой формы в BSL')
-    form.add_argument('db', help='база SQLite')
+    form.add_argument('db', help='база SQLite или исходный файл CF/CFE/EPF')
     form.add_argument('path', help='путь формы из find_objects')
     form.add_argument('-o', '--output', help='новый файл .bsl, иначе стандартный вывод')
     form.add_argument('--full', action='store_true',
                       help='сохранить ID и свойства для восстановления в bsl-trans-form '
-                           '(только для источника Form.xml)')
+                           '(если в базе нет XML, нужен исходный файл и ibcmd)')
+    form.add_argument('--source', help='путь к перенесённому исходному двоичному файлу базы')
+    form.add_argument('--ibcmd', help='путь к ibcmd для экспорта из двоичного файла')
+    form.add_argument('--temp-dir', help='каталог для временной выгрузки 1С')
 
     u = subparsers.add_parser(
         'update',
@@ -665,17 +672,28 @@ def run_form_bsl(args):
     """Запись возможна только в CLI. MCP остаётся доступен только на чтение."""
     import sqlite3
     from pathlib import Path
-    from .form_export import read_form_bsl
+    from .form_export import read_form_bsl, xml_to_bsl
+    from .form_export.native import BINARY, binary_form_xml
     from .mcp_server import McpServer
 
     server = McpServer()
     try:
-        server.open_db(args.db)
-        code, _ = read_form_bsl(server.conn(), server.resolve_path(args.path), full=args.full)
-        if args.output:
-            output = Path(args.output)
-            if output.suffix.lower() != '.bsl':
-                raise ValueError('Укажите новый файл с расширением .bsl')
+        output = Path(args.output) if args.output else None
+        if output and (output.suffix.lower() != '.bsl' or output.exists()):
+            raise ValueError('Укажите новый файл с расширением .bsl')
+        options = dict(ibcmd=args.ibcmd, temp_dir=args.temp_dir)
+        if Path(args.db).suffix.lower() in BINARY:
+            if args.source:
+                raise ValueError('--source применяется только к базе SQLite')
+            xml = binary_form_xml(args.db, args.path, **options)
+            code = xml_to_bsl(xml, code_only=not args.full)
+        else:
+            if not args.full and (args.source or args.ibcmd or args.temp_dir):
+                raise ValueError('Для чтения исходного файла базы укажите --full')
+            server.open_db(args.db)
+            code, _ = read_form_bsl(server.conn(), server.resolve_path(args.path), full=args.full,
+                                    native_options=dict(options, source=args.source))
+        if output:
             output.parent.mkdir(parents=True, exist_ok=True)
             with output.open('x', encoding='utf-8-sig', newline='\r\n') as dst:
                 dst.write(code)
@@ -688,6 +706,13 @@ def run_form_bsl(args):
     finally:
         server.close_all()
     return 0
+
+
+def add_full_forms(args):
+    """Дополнить текущую базу. Повторная распаковка тем же экстрактором не нужна."""
+    from .form_export.full import store_layouts
+    count = store_layouts(args.db, args.src, ibcmd=args.ibcmd, temp_dir=args.temp_dir)
+    print(f'Сохранено полных макетов управляемых форм: {count}')
 
 
 def main(argv=None):
@@ -711,6 +736,10 @@ def main(argv=None):
 
     if args.cmd == 'extract':
         from .dump import is_dump_dir
+        if args.full_forms and (not args.db or os.path.isdir(args.src)):
+            parser.error('--full-forms требует двоичный файл 1С и --db. Для XML он не нужен')
+        if args.ibcmd and not args.full_forms:
+            parser.error('--ibcmd применяется вместе с --full-forms')
         if is_dump_dir(args.src):
             return run_extract_dump(args)
 
@@ -768,6 +797,8 @@ def main(argv=None):
         if args.db:
             src_sha256, skip = check_same_source(args.src, args.db, args.force)
             if skip:
+                if args.full_forms:
+                    add_full_forms(args)
                 return 0
         stats = extract(
             args.src,
@@ -781,6 +812,8 @@ def main(argv=None):
             source_sha256=src_sha256,
             stream=False if args.no_stream else None,
         )
+        if args.full_forms:
+            add_full_forms(args)
     except FileNotFoundError as err:
         print(f'Файл не найден: {err}', file=sys.stderr)
         return 2

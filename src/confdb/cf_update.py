@@ -282,6 +282,11 @@ def _update_cf_tree_impl(tree_dir, db_path, *, source_file, source_sha256,
         dirty |= {g for g in stored if g not in fingerprints}
         source_id = conn.execute(
             'SELECT id FROM source ORDER BY id LIMIT 1').fetchone()[0]
+        # Выгрузка ibcmd относится к конкретному двоичному файлу. Ссылки
+        # неизменённой формы тоже могут зависеть от правок в других объектах.
+        conn.execute("DELETE FROM file WHERE source_id=? AND kind='form-xml' "
+                     "AND EXISTS (SELECT 1 FROM source WHERE id=? AND file_sha256 IS NOT ?)",
+                     (source_id, source_id, source_sha256))
         existing_paths = {path for (path,) in conn.execute(
             'SELECT path FROM meta_object WHERE source_id=?', (source_id,))}
         # Старый каскад при обновлении корня мог удалить чистые гранулы.

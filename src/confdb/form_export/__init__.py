@@ -1,14 +1,14 @@
-"""Чтение макета из БД. Экспортная часть bsl-trans-form 0.1.0, без сборщика форм."""
+"""Чтение макета из БД. Экспортная часть bsl-trans-form 0.2.0, без сборщика форм."""
 
 from .exporter import xml_to_bsl
 from .xmlio import FormError
 
 
-def read_form_bsl(conn, path, *, full=False):
+def read_form_bsl(conn, path, *, full=False, native_options=None):
     """Вернуть (процедура, источник) по внутреннему пути из meta_object.
 
-    file.object_id общий для полной и инкрементальной загрузки. Никаких
-    обращений к исходному каталогу, виртуальных модулей или записей в БД.
+    По умолчанию работаем только с содержимым базы. Для чтения исходного
+    двоичного файла CLI передаёт native_options. MCP не запускает процессы.
     """
     row = conn.execute(
         "SELECT id, type, parent_id FROM meta_object WHERE path=?", (path,)
@@ -24,20 +24,22 @@ def read_form_bsl(conn, path, *, full=False):
         "ORDER BY path LIKE '%.elem.json', id LIMIT 1",
         (oid,),
     ).fetchone()
-    if not layout:
-        raise FormError(
-            f"Макет формы не сохранён в базе: {path}. "
-            "Проверьте источник и наличие управляемой формы."
-        )
-    filename, data = layout
+    filename, data = layout or ("", None)
     try:
         if filename.lower().endswith(".xml"):
             return xml_to_bsl(data, code_only=not full), "Form.xml"
         if full:
+            if native_options is not None:
+                from .full import original_xml
+
+                xml = original_xml(conn, oid, path, **native_options)
+                return xml_to_bsl(xml), "Form.xml"
             raise FormError(
-                "Для --full нужна база из XML-выгрузки. "
-                "Из elem.json доступно только частичное описание."
+                "В базе нет полного Form.xml. Добавьте его командой "
+                "confdb extract Файл --db База --full-forms или используйте базу из XML-выгрузки."
             )
+        if not layout:
+            raise FormError(f"Макет формы не сохранён в базе: {path}")
         from .cf import render_cf
 
         return render_cf(conn, oid, parent_id, data), "elem.json"

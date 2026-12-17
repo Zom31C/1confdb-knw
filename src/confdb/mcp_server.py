@@ -627,7 +627,7 @@ GLOSSARY: Catalog=справочник (directory), Document=документ, I
 
 OBJECT PATHS: tools return and accept configurator-style Russian dotted paths: 'Справочник.Номенклатура', nested 'Справочник.Х.ФормаЭлемента' (legacy 'Catalog/Х/…' slash form is also accepted as input). In the 1C query language the table name for an object is exactly this dotted form: 'Справочник.Имя', 'Документ.Имя', 'РегистрСведений.Имя'…
 
-Управляемые формы. По пути самой формы form_bsl(path, limit, offset) показывает макет как процедуру BSL, включая связи полей с данными и имена обработчиков. Из cf/epf доступно частичное описание. Тела обработчиков читайте через module_outline и get_method.
+Управляемые формы. form_bsl(path, limit, offset) показывает макет как процедуру BSL. full=true сохраняет данные для сборки в bsl-trans-form, если база содержит Form.xml (выгрузка XML или extract --full-forms). Из одного elem.json доступно только частичное описание. Тела обработчиков читайте через module_outline и get_method.
 
 COMMON MODULES: in BSL code a common module is called by its bare name: 'ИмяМодуля.Функция(...)'. Prefixes like 'ОбщийМодуль.', 'Общий модуль.', 'ОбщМодуль.' are NOT valid code — never write them. The dotted 'Общий модуль.Имя' form only identifies the object in this knowledge base.
 
@@ -4388,12 +4388,12 @@ class McpServer:
                        'нужного вызова — find_method_context')
         return '\n'.join(out)
 
-    def form_bsl(self, path, limit=100, offset=0, db=None):
+    def form_bsl(self, path, limit=100, offset=0, db=None, full=False):
         """Процедура конструктора по сохранённому макету. Страницы по строкам."""
         from .form_export import FormError, read_form_bsl
         path = self.resolve_path(path, db)
         try:
-            code, source = read_form_bsl(self.conn(db), path)
+            code, source = read_form_bsl(self.conn(db), path, full=full)
         except FormError as exc:
             raise UserError(str(exc)) from exc
         lines = code.rstrip('\n').split('\n')
@@ -5807,10 +5807,12 @@ TOOLS = [
          'Показать макет управляемой формы как процедуру BSL. Путь самой формы '
          'из find_objects, например Справочник.Организации.ФормаЭлемента. '
          'Элементы, родители, пути к данным, реквизиты, команды и обработчики. '
-         'По Form.xml или частично по elem.json из cf/epf. Без служебных ID. '
+         'По Form.xml или частично по elem.json из CF/CFE/EPF. По умолчанию без ID. '
+         'full=true добавляет данные для сборки в bsl-trans-form. Нужен Form.xml '
+         'из выгрузки или из confdb extract --full-forms. '
          'limit и offset в строках, по умолчанию 100, максимум 200. '
          'Для исходного кода обработчиков используйте module_outline и get_method.',
-         _schema({'path': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
+         _schema({'path': _STR, 'limit': _LIMIT, 'offset': _OFFSET, 'full': _BOOL,
                   'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.form_bsl),
     Tool('find_mxl',
