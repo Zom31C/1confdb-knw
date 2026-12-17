@@ -627,6 +627,8 @@ GLOSSARY: Catalog=справочник (directory), Document=документ, I
 
 OBJECT PATHS: tools return and accept configurator-style Russian dotted paths: 'Справочник.Номенклатура', nested 'Справочник.Х.ФормаЭлемента' (legacy 'Catalog/Х/…' slash form is also accepted as input). In the 1C query language the table name for an object is exactly this dotted form: 'Справочник.Имя', 'Документ.Имя', 'РегистрСведений.Имя'…
 
+Управляемые формы. По пути самой формы form_bsl(path, limit, offset) показывает макет как процедуру BSL, включая связи полей с данными и имена обработчиков. Из cf/epf доступно частичное описание. Тела обработчиков читайте через module_outline и get_method.
+
 COMMON MODULES: in BSL code a common module is called by its bare name: 'ИмяМодуля.Функция(...)'. Prefixes like 'ОбщийМодуль.', 'Общий модуль.', 'ОбщМодуль.' are NOT valid code — never write them. The dotted 'Общий модуль.Имя' form only identifies the object in this knowledge base.
 
 DATABASE FILE: the SQLite file is internal to the server. Do NOT search for it, open it, read it from disk, or ask the user for its location — you have no filesystem access to it. Everything is available through the tools below; the sql tool runs arbitrary read-only SELECTs.
@@ -1653,6 +1655,10 @@ class McpServer:
             out.extend(self._enum_card_lines(q, oid, row[4]))
         if (row[0] or '').endswith('Form') and want('forms'):
             out.extend(self._form_card_lines(q, oid))
+            if q("SELECT 1 FROM file WHERE object_id=? AND data IS NOT NULL "
+                 "AND (path LIKE '%/Form.xml' OR path='Form.xml' OR path LIKE '%.elem.json') "
+                 "LIMIT 1", (oid,)).fetchone():
+                out.append(f'Описание макета на BSL — form_bsl(path="{ru_path(path)}").')
         oprops = q('SELECT name, value FROM object_property '
                    'WHERE object_id=? ORDER BY ord', (oid,)).fetchall() \
             if want('props') else []
@@ -4382,6 +4388,25 @@ class McpServer:
                        'нужного вызова — find_method_context')
         return '\n'.join(out)
 
+    def form_bsl(self, path, limit=100, offset=0, db=None):
+        """Процедура конструктора по сохранённому макету. Страницы по строкам."""
+        from .form_export import FormError, read_form_bsl
+        path = self.resolve_path(path, db)
+        try:
+            code, source = read_form_bsl(self.conn(db), path)
+        except FormError as exc:
+            raise UserError(str(exc)) from exc
+        lines = code.rstrip('\n').split('\n')
+        # В файле CLI предупреждение идёт отдельным комментарием.
+        # В MCP источник виден в заголовке каждой страницы.
+        if source == 'elem.json' and lines[0].startswith('//'):
+            lines.pop(0)
+        offset, limit = page_offset(offset), page_limit(limit)
+        part = lines[offset:offset + limit]
+        mode = 'частичное описание из elem.json' if source == 'elem.json' else source
+        return '\n'.join([f'// Макет {ru_path(path)} ({mode})', *part,
+                          '// ' + page_note(len(lines), offset, len(part), ' строк BSL')])
+
     def find_mxl(self, path=None, parameter=None, area=None, text=None,
                  limit=10, offset=0, db=None):
         """Страница макетов. Одновременные фильтры требуют связи параметра с областью."""
@@ -5778,6 +5803,16 @@ TOOLS = [
                   'fts_syntax': _BOOL,
                   'db': _DB, 'group': _GROUP}),
          McpServer.find_methods),
+    Tool('form_bsl',
+         'Показать макет управляемой формы как процедуру BSL. Путь самой формы '
+         'из find_objects, например Справочник.Организации.ФормаЭлемента. '
+         'Элементы, родители, пути к данным, реквизиты, команды и обработчики. '
+         'По Form.xml или частично по elem.json из cf/epf. Без служебных ID. '
+         'limit и offset в строках, по умолчанию 100, максимум 200. '
+         'Для исходного кода обработчиков используйте module_outline и get_method.',
+         _schema({'path': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
+                  'db': _DB, 'group': _GROUP}, ('path',)),
+         McpServer.form_bsl),
     Tool('find_mxl',
          'Найти табличные макеты 1С по владельцу или пути макета path, точным именам '
          'parameter и area и фразе text. Параметр должен входить в указанную область.',

@@ -53,6 +53,14 @@ def build_parser():
     c = subparsers.add_parser('check', help='проверить запросы СКД в готовой базе')
     c.add_argument('db', help='путь к базе SQLite')
 
+    form = subparsers.add_parser('form-bsl', help='выгрузить макет управляемой формы в BSL')
+    form.add_argument('db', help='база SQLite')
+    form.add_argument('path', help='путь формы из find_objects')
+    form.add_argument('-o', '--output', help='новый файл .bsl, иначе стандартный вывод')
+    form.add_argument('--full', action='store_true',
+                      help='сохранить ID и свойства для восстановления в bsl-trans-form '
+                           '(только для источника Form.xml)')
+
     u = subparsers.add_parser(
         'update',
         help='инкрементальное обновление базы из выгрузки конфигурации в '
@@ -653,6 +661,35 @@ def run_repos(args):
     return 0
 
 
+def run_form_bsl(args):
+    """Запись возможна только в CLI. MCP остаётся доступен только на чтение."""
+    import sqlite3
+    from pathlib import Path
+    from .form_export import read_form_bsl
+    from .mcp_server import McpServer
+
+    server = McpServer()
+    try:
+        server.open_db(args.db)
+        code, _ = read_form_bsl(server.conn(), server.resolve_path(args.path), full=args.full)
+        if args.output:
+            output = Path(args.output)
+            if output.suffix.lower() != '.bsl':
+                raise ValueError('Укажите новый файл с расширением .bsl')
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with output.open('x', encoding='utf-8-sig', newline='\r\n') as dst:
+                dst.write(code)
+            print(output)
+        else:
+            sys.stdout.write(code)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f'Ошибка выгрузки формы — {exc}', file=sys.stderr)
+        return 1
+    finally:
+        server.close_all()
+    return 0
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -665,6 +702,9 @@ def main(argv=None):
 
     if args.cmd == 'check':
         return run_check(args.db)
+
+    if args.cmd == 'form-bsl':
+        return run_form_bsl(args)
 
     if args.cmd == 'update':
         return run_update(args)
