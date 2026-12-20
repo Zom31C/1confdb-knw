@@ -38,7 +38,7 @@ file and NOTICE.md — the only documentation shipped to `dist\`.
   3.10, so green tests do NOT prove 3.9 compatibility — check new syntax by eye.
 - Windows-oriented: `.bat` wrappers in repo root, venv in `.venv`. Comments, docstrings and
   user-facing text are in **Russian**.
-- Package version is `<major>.<schema revision>.<tool patch>` — now **1.17.0** (schema rev 17).
+- Package version is `<major>.<schema revision>.<tool patch>` — now **1.17.3** (schema rev 17).
   User rule (2026-11-08): the SECOND digit follows the DB schema revision
   (`writer.SCHEMA_VERSION` = `PRAGMA user_version` of built bases) and resets the last digit
   to 0; the LAST digit increments on tool improvements/fixes (MCP/CLI). Guards:
@@ -85,7 +85,12 @@ One line each; detail in docs/details.md «Состав» and on the page named 
   FTS rebuilds in shard GENERATIONS so open connections never block the swap). A dump DB is
   schema-rev 15 like cf DBs; the ONLY stop-the-server case is a full rebuild (file delete).
 - `__main__.py` — CLI: `extract` (.cf OR a dump dir), `update`, `repos` (git sources),
-  `check`, `fts`, `bench`, `1confdb-knw`, `web`.
+  `check`, `fts`, `bench`, `form-bsl`, `1confdb-knw`, `web`.
+- `form_export/` — read a managed form layout on demand via MCP `form_bsl` or CLI
+  `form-bsl`. Includes the export side of bsl-trans-form. CLI `--full` preserves
+  Form.xml details for the separate builder. For binaries the CLI obtains
+  original XML via ibcmd. `extract --full-forms` stores it for MCP/offline use.
+  Without XML, elem.json and header_json provide partial views. Page `form-bsl`.
 - `repos.py` — git sources of knowledge bases: registry `git_sources` in
   `~/.confdb/config.json`, managed shallow mirrors `~/.confdb/repos/<id>`
   (clone/fetch + reset --hard + clean -fd), source detection (dump dir with

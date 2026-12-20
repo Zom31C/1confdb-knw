@@ -84,6 +84,7 @@ def test_tools_list(tmp_path_factory):
                      'module_outline', 'get_method',
                      'find_method_context', 'method_dependencies',
                      'method_result_schema', 'find_methods',
+                     'skd_search', 'skd_read',
                      'skd_of', 'find_skd', 'find_mxl', 'mxl_of', 'form_bsl', 'xdto_of', 'find_xdto',
                      'check_query', 'check_syntax', 'sql',
                      'syntax_search', 'syntax_card', 'syntax_children',

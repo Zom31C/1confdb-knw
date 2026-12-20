@@ -4479,6 +4479,24 @@ class McpServer:
         out.append('… ' + page_note(total, offset, len(out) - 1))
         return '\n'.join(out)
 
+    def skd_search(self, text='', features='', limit=20, offset=0, db=None):
+        from . import skd_tools
+        try:
+            return skd_tools.result(skd_tools.search(
+                self.conn(db), text, features, page_limit(limit), page_offset(offset)))
+        except (ValueError, OSError) as exc:
+            raise UserError(str(exc)) from exc
+
+    def skd_read(self, path, section='summary', name=None, dataset=None, variant=None,
+                 find=None, limit=25, offset=0, db=None):
+        from . import skd_tools
+        try:
+            return skd_tools.result(skd_tools.read(
+                self.conn(db), path, section, name, dataset, variant, find,
+                page_limit(limit), page_offset(offset)))
+        except (ValueError, OSError) as exc:
+            raise UserError(str(exc)) from exc
+
     def skd_of(self, path, db=None):
         path = self.resolve_path(path, db)
         missing = self._object_missing_note(path, db)
@@ -5827,6 +5845,18 @@ TOOLS = [
          _schema({'path': _STR, 'section': {'type': 'string', 'enum': ['parameters', 'areas', 'text']},
                   'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.mxl_of),
+    Tool('skd_search',
+         'Найти схемы СКД в исходной выгрузке по тексту и признакам features через запятую '
+         '(chart, table, period, conditionalAppearance). Без выгрузки доступны только запросы.',
+         _schema({'text': _STR, 'features': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
+                  'db': _DB, 'group': _GROUP}), McpServer.skd_search),
+    Tool('skd_read',
+         'Прочитать схему по path из skd_search. Разделы summary, parameters, fields, query, '
+         'settings, variants, extras, totals, links, calculated, templates или BSL brief/custom/full. '
+         'partial=true означает данные, выведенные только из запроса.',
+         _schema({'path': _STR, 'section': _STR, 'name': _STR, 'dataset': _STR,
+                  'variant': _STR, 'find': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
+                  'db': _DB, 'group': _GROUP}, ('path',)), McpServer.skd_read),
     Tool('skd_of',
          'All SKD (report) queries of an object — the best examples of how '
          'THIS configuration queries its own tables.',
