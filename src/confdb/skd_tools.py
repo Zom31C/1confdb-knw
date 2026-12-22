@@ -78,5 +78,8 @@ def read(conn, path, section='summary', name=None, dataset=None, variant=None, f
                        limit=limit, offset=offset)
 
 
-def result(data):
+def result(data, limit, offset):
+    end = offset + limit
+    if end < data.get('total', 0):
+        data = {**data, 'next_offset': end}
     return json.dumps(data, ensure_ascii=False, separators=(',', ':'))

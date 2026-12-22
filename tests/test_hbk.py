@@ -471,7 +471,7 @@ def test_mcp_syntax_tools(mini_db):
     assert {'syntax_search', 'syntax_card', 'syntax_children'} <= names
     # PRIMER рассказывает про помощник
     resp = server.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'})
-    assert 'PLATFORM SYNTAX HELPER' in resp['result']['instructions']
+    assert 'syntax_search → syntax_card' in resp['result']['instructions']
     # регрессия отзыва 2026-11-10: устаревшее «сервер не проверяет синтаксис,
     # нужен 1confdb-knw-lsp» противоречило встроенному check_syntax
     assert 'does NOT check 1C code syntax' not in resp['result']['instructions']

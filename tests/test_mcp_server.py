@@ -70,7 +70,9 @@ def _stamp(db, revision):
 def test_initialize_has_primer(tmp_path_factory):
     server = _server(tmp_path_factory)
     resp = server.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'})
-    assert 'meta_object' in resp['result']['instructions']
+    instructions = resp['result']['instructions']
+    assert 'db_list' in instructions and 'db_schema' in instructions
+    assert len(instructions) < 2200
     assert resp['result']['protocolVersion']
 
 
@@ -86,7 +88,7 @@ def test_tools_list(tmp_path_factory):
                      'method_result_schema', 'find_methods',
                      'skd_search', 'skd_read',
                      'skd_of', 'find_skd', 'find_mxl', 'mxl_of', 'form_bsl', 'xdto_of', 'find_xdto',
-                     'check_query', 'check_syntax', 'sql',
+                     'check_query', 'check_syntax', 'db_schema', 'sql',
                      'syntax_search', 'syntax_card', 'syntax_children',
                      'compare_object', 'method_diff', 'config_diff',
                      'extension_diff', 'configuration_info',
@@ -431,7 +433,6 @@ def test_object_card_sections_and_pagination(tmp_path_factory):
                   sections='attrs')['content'][0]['text']
     assert 'Реквизиты' in attrs
     assert 'Табличная часть' not in attrs
-    assert 'Разделы: attrs' in attrs
     tabs = _call(server, 'object_card', path=doc,
                  sections='tabulars')['content'][0]['text']
     assert 'Табличная часть Товары' in tabs
@@ -439,7 +440,7 @@ def test_object_card_sections_and_pagination(tmp_path_factory):
     # пагинация полей секции Оплата (3 поля): limit=2, offset=1
     page = _call(server, 'object_card', path=doc, sections='tabulars',
                  limit=2, offset=1)['content'][0]['text']
-    assert 'показано 2–3 из 3' in page
+    assert 'всего найдено 3; показано 2–3' in page
     # неизвестный раздел — ошибка со списком доступных
     bad = _call(server, 'object_card', path=doc, sections='nope')
     assert bad.get('isError')
@@ -461,6 +462,51 @@ def test_service_card_unbound_handlers():
     assert 'GET /x → обработчик Получить' in text
     assert 'Обработчики без маршрута (1): Служебный' in text
     conn.close()
+
+
+def test_compact_responses_keep_access_to_details(tmp_path_factory):
+    server = _server(tmp_path_factory)
+    path = 'Catalog/Справочник1'
+    db = server.dbs[server.active]['path']
+    conn = sqlite3.connect(db)
+    try:
+        oid = conn.execute('SELECT id FROM meta_object WHERE path=?', (path,)).fetchone()[0]
+        conn.executemany('INSERT INTO meta_attribute(object_id,ord,name,type_str) VALUES(?,?,?,?)',
+                         [(oid, i + 100, f'Поле{i:02d}', 'Число') for i in range(25)])
+        outline = '\n'.join(f'Процедура П{i:02d}()' for i in range(65))
+        conn.execute('UPDATE module SET body=? WHERE object_id=?', (outline, oid))
+        conn.commit()
+    finally:
+        conn.close()
+
+    def result(tool, **args):
+        response = _call(server, tool, **args)
+        assert not response.get('isError'), response
+        return response['content'][0]['text']
+
+    card = result('object_card', path=path, sections='attrs')
+    assert 'offset=20' in card and 'Поле24' not in card and db not in card
+    assert 'Поле24' in result('object_card', path=path, sections='attrs', offset=20)
+    assert 'Поле24' in result('object_card', path=path, sections='attrs', limit=0)
+    tab = result('object_card', path='Document/ЗаказПокупателя', tabular='Оплата', limit=1)
+    assert 'Табличная часть Оплата' in tab and 'Табличная часть Товары' not in tab
+    head = result('module_outline', path=path)
+    assert 'offset=60' in head and 'Процедура П60()' not in head
+    assert 'Процедура П64()' in result('module_outline', path=path, offset=60)
+    assert outline in result('module_outline', path=path, limit=0)
+    assert 'meta_object' in result('db_schema')
+    schema = result('db_schema', tables='module, method')
+    assert 'module_id → module.id' in schema and 'object_id → meta_object.id' in schema
+    assert 'form_command(' not in schema
+    roles = json.loads(result('role_rights', role='НетРоли', format='json'))
+    assert roles['db']['alias'] == server.active
+    server.close_all()
+
+
+def test_plain_syntax_without_an_open_db():
+    response = _call(McpServer(), 'check_syntax', text='А = 1;')
+    assert not response.get('isError')
+    assert 'OK: синтаксических ошибок нет' in response['content'][0]['text']
 
 
 def test_check_syntax_semantic_boundaries(tmp_path_factory):
@@ -3055,8 +3101,8 @@ def test_db_list_hints_explicit_target_when_multiple(tmp_path_factory):
 
 def test_primer_explicit_target_rule():
     """PRIMER велит явно указывать базу при нескольких базах/группах."""
-    assert 'EXPLICIT TARGET RULE' in mcp_server.PRIMER
-    assert 'MORE THAN ONE base' in mcp_server.PRIMER
+    assert 'При нескольких базах явно задавайте db=алиас или group=имя' in mcp_server.PRIMER
+    assert 'Приоритет group, затем db' in mcp_server.PRIMER
 
 
 # -- полнота метаданных: значения перечислений и диагностика фильтра path ----
@@ -3443,7 +3489,9 @@ def test_object_card_subscription_source_filter_and_page(tmp_path_factory):
     miss = _call_ok(server, 'object_card', path=p, source='Документ.НетТакого')
     assert 'НЕ входит' in miss
     page = _call_ok(server, 'object_card', path=p, limit=1)
-    assert 'страница offset=' in page
+    assert 'ТипТест' in page and '1 из 2 не распознано' in page
+    empty = _call_ok(server, 'object_card', path=p, limit=1, offset=1)
+    assert 'страница offset=1' in empty and 'нет на этой странице' in empty
 
 
 def test_config_diff_summary_label_module_count(tmp_path_factory):
@@ -3494,7 +3542,7 @@ def test_check_syntax_schema_documents_scenarios(tmp_path_factory):
     tool = next(t for t in resp['result']['tools'] if t['name'] == 'check_syntax')
     props = tool['inputSchema']['properties']
     assert 'syntax_check_dirs' in props['file_path'].get('description', '')
-    assert 'AS EXTRACTED' in tool['description']
+    assert 'Снимок модуля в базе' in props['path']['description']
     server.close_db()
 
 

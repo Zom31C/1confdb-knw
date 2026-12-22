@@ -201,7 +201,10 @@ def _subscription_lines(entry, method_found=True, limit=0, offset=0, source=None
     if limit > 0:
         shown = sources[offset:offset + limit]
         text = ', '.join(ru_path(s) for s in shown) or 'нет на этой странице'
-        body = f'Источники ({total}), страница offset={offset} ({len(shown)}): ' + text
+        label = f'Источники ({total})'
+        if offset or len(shown) < len(sources):
+            label += f', страница offset={offset} ({len(shown)})'
+        body = f'{label}: {text}'
         if offset + limit < len(sources):
             body += f'; следующая страница offset={offset + limit}'
         if entry['unresolved']:
@@ -485,7 +488,8 @@ def body_hits(body, needle, line_start=1, limit=3, width=150, scope='all'):
     offset = 0
     for i, line in enumerate(body.split('\n')):
         ll = line.lower()
-        if low in ll:
+        pos = ll.find(low)
+        if pos >= 0:
             ok = True
             if scope != 'all':
                 ok = False
@@ -497,10 +501,17 @@ def body_hits(body, needle, line_start=1, limit=3, width=150, scope='all'):
                     kind = _scope_kind_at(regions, starts, offset + p)
                     if _scope_accepts(kind, scope):
                         ok = True
+                        pos = p
                         break
                     s = p + 1
             if ok:
-                hits.append(f'строка {line_start + i}: {line.strip()[:width]}')
+                indent = len(line) - len(line.lstrip())
+                stripped = line.strip()
+                begin = max(0, pos - indent - width // 3) if pos - indent >= width else 0
+                snippet = ('…' if begin else '') + stripped[begin:begin + width]
+                if begin + width < len(stripped):
+                    snippet += '…'
+                hits.append(f'строка {line_start + i}: {snippet}')
                 if len(hits) >= limit:
                     break
         offset += len(line) + 1
@@ -621,64 +632,15 @@ def _json_envelope(tool_name, meta, data, status='ok',
     }
 
 
-PRIMER = """1confdb-knw: MCP server over one or several knowledge bases of a 1C:Enterprise 8 configuration — metadata, BSL code and SKD queries, extracted from binary .cf/.cfe/.epf files into SQLite. 1C is a Russian business-automation platform; a configuration contains metadata objects, their fields, modules of 1C-language code (Russian keywords) and SKD report queries. All object/field names are in Russian.
+PRIMER = """1confdb-knw читает снимки конфигураций 1С: метаданные, BSL, СКД и права. Начните с db_list. При нескольких базах явно задавайте db=алиас или group=имя. Приоритет group, затем db, затем активная база. db="*" охватывает все базы, group="*" — все группы. В веерном ответе проверяйте ошибки каждой базы.
 
-GLOSSARY: Catalog=справочник (directory), Document=документ, InformationRegister/AccumulationRegister=регистры, Enum=перечисление, DataProcessor=обработка, Report=отчет, DefinedType=определяемый тип, CommonAttribute=общий реквизит, CommonModule=общий модуль. Tabular section (табличная часть) = row table of an object (e.g. Документ.ЗаказПокупателя has section Запасы with fields Номенклатура, Цена…).
+• Объект: find_objects → object_card с нужными sections. Передавайте точный path из выдачи, например Справочник.Организации. В BSL общий модуль вызывается как ИмяМодуля.Метод().
+• Код: find_methods → find_method_context для фрагмента, get_method для полного исходника. Используйте path, code_name и name из выдачи. check_syntax(text=…) проверяет правки, check_query — запрос 1С.
+• СКД: skd_search → skd_read. Для примеров запросов подходят find_skd и skd_of. API платформы: syntax_search → syntax_card, если помощник подключён.
+• Сравнение: config_diff(mode="detailed") → compare_object → method_diff. expect={алиас: SHA-256 или префикс} закрепляет исходники. Для расширений — extension_diff.
+• Права: отсутствие записи означает «право не задано». Выдача показывает известные имена прав и префиксы UUID остальных. Значения из файла и пробелы извлечения указаны отдельно.
 
-OBJECT PATHS: tools return and accept configurator-style Russian dotted paths: 'Справочник.Номенклатура', nested 'Справочник.Х.ФормаЭлемента' (legacy 'Catalog/Х/…' slash form is also accepted as input). In the 1C query language the table name for an object is exactly this dotted form: 'Справочник.Имя', 'Документ.Имя', 'РегистрСведений.Имя'…
-
-Управляемые формы. form_bsl(path, limit, offset) показывает макет как процедуру BSL. full=true сохраняет данные для сборки в bsl-trans-form, если база содержит Form.xml (выгрузка XML или extract --full-forms). Из одного elem.json доступно только частичное описание. Тела обработчиков читайте через module_outline и get_method.
-
-COMMON MODULES: in BSL code a common module is called by its bare name: 'ИмяМодуля.Функция(...)'. Prefixes like 'ОбщийМодуль.', 'Общий модуль.', 'ОбщМодуль.' are NOT valid code — never write them. The dotted 'Общий модуль.Имя' form only identifies the object in this knowledge base.
-
-DATABASE FILE: the SQLite file is internal to the server. Do NOT search for it, open it, read it from disk, or ask the user for its location — you have no filesystem access to it. Everything is available through the tools below; the sql tool runs arbitrary read-only SELECTs.
-
-PLATFORM SYNTAX HELPER: when the server runs with --syntax-db, three extra tools answer from the 1C platform's BUILT-IN SYNTAX HELPER — documentation of the standard library itself, independent of any configuration: syntax_search (fuzzy search over ~25300 topics: global-context methods, types and their members, system-table fields; RU/EN names, word parts and typos all work), syntax_card(id) (the full card: RU/EN signatures, parameters with types, availability per platform — server/thick/thin/web/mobile, since-version, description, example, cross-links), syntax_children(id) (tree navigation; no id = the two roots). Use them to verify that a global method exists and to get its exact signature, parameters and execution contexts BEFORE writing code; ids marked '(id=N)' inside card texts are syntax_card targets. The division of labor: configuration bases tell what THIS configuration contains, the syntax helper tells what the PLATFORM offers. db_list reports the helper's status up front (attached: platform version and topic count; not attached: how to attach it) — read it there BEFORE the first syntax_* call. If the helper is not attached, the tools say so — a server setup fact, not a query error; do not retry: tell the user the server must be started with --syntax-db <path to syntax.db> (or the syntax_db key in ~/.confdb/config.json, then restarted); syntax.db is built from the platform's help file: 'confdb hbk unpack <shcntx_ru.hbk from the platform bin directory> -o <dir>' then 'confdb hbk build <dir> --db syntax.db'.
-
-MULTIPLE DATABASES: the server can hold several knowledge bases at once — typically the MAIN configuration plus extensions/data processors (.cfe/.epf extracted into their own .db files). Each open base has an alias. All tools query the ACTIVE base; to query a specific base without switching, pass its alias as the db parameter (e.g. find_objects(mask=…, db='расш_интеграция')). Management tools: db_list (what is open, which is active), db_open (open another base file while the server runs — the path comes from the user), db_use (switch the active base), db_close. An extension usually adds/overrides objects of the main configuration — if something is not found in one base, check the other. Special db value '*': run a tool on every open base at once (the answer is sectioned per base) — one call to compare the main configuration with all extensions.
-
-CONFIGURATION GROUPS: a group bundles related databases (main configuration + extensions + data processors) as a single unit. SEVERAL groups can be open at the same time — typically two different configurations, or two releases of the same one; group_list shows them all and marks the active one. To query ONE group separately, pass group=<name> to any data tool: it runs on every database of that group and sections the answer per database. group='*' runs the tool on every group at once, keeping the groups apart in the answer. WITHOUT the group parameter only the ACTIVE base is queried — NOT the whole active group — so when several groups are open always name the group you mean; db='*' ignores the division and mixes every open base, so prefer group='*' for a per-group picture. Priority: explicit group > explicit db > the active base. group_use switches the active group and makes its first base the active one. Management tools: group_create (create an empty group), group_add_db (add an open database to a group), group_remove_db (remove a database from a group — the database itself stays open), group_list (all groups with their databases), group_use (switch the active group), group_close (delete a group — databases are NOT closed). compare_object and extension_diff take explicit aliases (db_left/db_right, extension_db/base_db) and know nothing about groups — pick the aliases with db_list/group_list.
-EXPLICIT TARGET RULE: when MORE THAN ONE base OR more than one group is open, ALWAYS name the target explicitly in every data tool — db=<alias> for one base, group=<name> for one group, db='*' / group='*' for all of them. Do NOT rely on the active base: it is only a convenience default for a SINGLE configuration (within a group the active base is the main .cf configuration, not an extension) and it never covers the other open bases or groups. db_list / group_list show what is open — when several are open, read the alias/group from there and pass it. Only when exactly one base is open may you omit db/group.
-A base that cannot answer does NOT sink a fan-out call (group=<name>, group='*', db='*'): its own section carries 'ошибка [КАТЕГОРИЯ]: …' — DB_LOCKED is transient, the same call may pass on a retry — while the other bases answer normally, and the answer ends with 'баз с ошибкой N из M: <aliases>' so a partial answer is never read as a complete one. The call is marked isError only when EVERY base refused; then the per-base sections are still there to show what broke where.
-
-DATABASE IDENTIFIER: get_method(body_only=true) returns just the stored source for one database. The regular database reports include a header line identifying the source database and, when the base belongs to a group, the group: '=== группа <имя> / база <алиас> (<путь>) ===' (a base in several groups prints all of them: '=== группы A, B / база …'). Read it before trusting a result: it says which configuration the answer came from. This lets you compare configurations (e.g. standard vs customized) or understand which base contains a method (main configuration vs extension). Use db='*' to query all bases at once and compare results side-by-side.
-
-PAGING SEARCH RESULTS: find_objects, find_field, find_methods, find_skd, find_xdto, refs_of, role_rights and object_rights return ONE PAGE of their hits — limit is the page size (1..200), offset is how many hits of the SAME search to skip. Every answer ends with a paging line: '… всего найдено N; показано a–b; есть ещё K — следующий вызов с offset=b' (total hit count, the range shown, how many are left and the offset to pass for the next page); when the page holds everything it says 'это все результаты' instead. The order of hits is stable, so consecutive pages never overlap or skip — to read further, call the same tool with the printed offset. Do NOT raise limit to 200 and do not narrow the mask just to fit one answer: page. find_xdto counts matching types and properties as one list (types first, then properties) and names both counts; refs_of pages each of its two lists with the same offset; role_rights pages the targets of a role and object_rights pages the roles touching an object.
-
-COMPARING BASES: config_diff(db_left, db_right, mode="detailed") lists added, removed, changed and renamed objects across two releases. Page with limit/offset and use format="json" to automate the audit. Set expect={alias: source SHA-256 or prefix} to pin the input files. Use the returned paths in compare_object to see changed fields, forms, code and SKD. Use method_diff to inspect a signature and body, including parameter passing mode. extension_diff(extension_db, base_db, base_db_new) reports target availability per release, changed target declarations, changed borrowed objects and affected direct call sites. configuration_info and db_list identify the source kind and release. The comparison tools take explicit aliases for the input bases.
-
-REGISTERS: object_card of a РегистрСведений/РегистрНакопления lists Измерения (dimensions — they form the record key), Ресурсы (resources — the stored values) and Реквизиты (attributes) as SEPARATE groups, plus Периодичность and Режим записи (независимый / подчинение регистратору). Before writing СрезПоследних or joining a register, check whether the field you rely on is a dimension: only dimensions guarantee one row per key. A periodicity code that could not be decoded is shown as the raw code, never as a guessed name.
-
-ROLE RIGHTS: role_rights(role) lists the EXPLICIT rights one role carries — a line per target (the object itself, one of its attributes / tabular-section fields, or one of its tabular sections) with the rights set on it and the record-level restriction (RLS) text; object_rights(path) turns it around and lists the roles that carry explicit rights on that object, its fields and sections included (pass role to see one role-object pair in full). Storage is SPARSE: a target or a role absent from the answer means the right is NOT SET, never 'denied' — and roles whose rights file could not be read are counted out loud instead of being silently missing. THREE UUID SPACES — never merge them into one dictionary: (1) right_uuid is the PLATFORM RIGHT KIND (one of 66 across the entire 1C platform, e.g. '287b74b8…' = 'Чтение' — but the name is NOT confirmed, only the uuid; printed as 'право 287b74b8=1'); (2) target_uuid is the TARGET OBJECT in this configuration (the object/attribute/tabular section the right applies to; printed as a Russian path like 'Справочник.Номенклатура' or 'цель uuid …' when unresolved); (3) role uuid (role_id in role_right) is the ROLE ITSELF as a metadata object (the row in meta_object where type='Role'). The configuration holds NO right names and no value dictionary, so never render them as 'Чтение'/'Запись' or as allowed/forbidden — say that the name is not confirmed. FIVE STATES of a right record — never collapse them: (1) extracted and interpreted — a row in role_right with a resolved target and a known value; (2) extracted partially — the file was read, but the target uuid did not resolve (shown as 'цель не распознана' with a reason: marker de29c81d / dedup fields / subitem without table); (3) data present but meaning unconfirmed — right uuid and value stored, but the platform dictionary of 66 right kinds is NOT filled, so names shown as uuid with caveat; (4) data unavailable — parsed=0 in role_rights_state, file could not be read (error in role_rights_state.error); (5) no explicit record — sparse storage, absence means NOT SET. NEVER conclude 'access denied' from absence: the role may carry the right on a different target, or inherit from another role, or the file may be unreadable. LONG TEXTS: RLS texts are truncated to 600 chars by default; pass full=True to role_rights/object_rights to get full RLS texts and (for object_rights) lift the 12-targets-per-role cap — the short answer names how many are truncated/hidden and says 'передайте full=True для полного текста'.
-
-EFFECTIVE RIGHTS: effective_rights(roles=[…], path=?) combines EXPLICIT rights of several roles — one row per (target, right) with the list of source roles. Storage is SPARSE: absence of a record means the right is NOT SET for all listed roles, never 'denied'. Roles with parsed=0 (unreadable rights file) are counted as incomplete input; the answer always says 'вывод неполон: возможны динамические проверки (ПривилегированныйРежим, ПравоДоступа)' — privileged mode, programmatic access checks and UI visibility are beyond static analysis. role_diff(roles_a, roles_b) shows which (target, right) pairs exist only in set A, only in set B, or in both — useful for 'what will be lost if I narrow the role?' or 'what does this extension role add?'. Neither tool implements role inheritance: 1C has no role inheritance mechanism, so the union is purely set-theoretic over explicit records.
-
-JSON FORMAT: tools role_rights, object_rights, effective_rights accept parameter format='text'|'json' (default 'text'). With format='json' they return a structured envelope: {tool, db: {alias, path, group}, schema_revision, extractor_version, source: {file_sha256, extracted_at}, status: 'ok'|'incomplete'|'error', completeness: {total, shown, ...}, limits: [...], data: {...}}. The envelope carries the source fingerprint (SHA-256) and extraction date for reproducibility — you can verify the answer was built from the same .cf file. Status 'incomplete' means some roles were unreadable (parsed=0) or targets unresolved; 'error' means the role/object was not found. Other tools still return text only — JSON format will be extended gradually if needed.
-
-DATABASE SCHEMA (for the sql tool; path columns store the legacy slash form 'Catalog/Имя', but string literals in the Russian dotted form ('Справочник.Имя') are auto-converted — either form works in WHERE path = …):
-- meta_object(id, path, type, type_ru, name, uuid, comment, parent_id, ord). path like 'Catalog/Номенклатура'; type = English stem (Catalog, Document, InformationRegister, Enum, CommonModule, DefinedType…); type_ru = Russian label as in the configurator.
-- meta_attribute(object_id, ord, name, type_str, tabular, uuid). Object fields; tabular NULL = header attribute, else the tabular section the field belongs to; uuid = the field's own metadata id (what a role right on a field points at), NULL when the header carries none. type_str examples: 'Строка(50)', 'Число', 'Ссылка: Справочник.Валюты', 'ОпределяемыйТип: … (Ссылка: …)', composites joined with ' | '. Read the unresolved forms as follows: 'Ссылка' alone = a generic platform type (any reference), NOT an extraction failure; 'Ссылка: Имя (объект не найден в базе)' = the target name is known but no such object exists in THIS base — check the other open bases; type_str NULL = the metadata header carries no type description for this field, i.e. not extracted.
-- meta_tabular(object_id, ord, name, uuid) — tabular sections in declaration order; uuid = the section's own metadata id.
-- module(object_id, code_name, context, body). code_name: 'obj' (object module), 'mgr' (manager module), form/common modules etc.; context = execution context for common modules (Сервер/Клиент/…); body = module text WITHOUT method bodies (signatures, comments, #Если regions) — a table of contents.
-- method(id, module_id, ord, kind, name, signature, is_export, directives, description, line_start, line_end, body). Procedures/functions of the 1C code; directives like '&НаСервере'/'&НаКлиенте'; description = comment block above the method.
-- attribute_ref(attribute_id, ord, uuid, object_id) — which metadata objects a field's type references (one row per member; NULL object = a generic platform type, whose uuid matches no object of this configuration). Use for joins and impact analysis ('who references X').
-- xdto_type(object_id, ord, name, kind, base, base_ns, facets, enum_values) — the types an XDTO package declares: kind is objectType, valueType (a simple/enumeration type) or typeDef (an anonymous type nested in a property); base/base_ns name the base type and the namespace it comes from; facets holds the remaining XML attributes as 'name=value; …' (maxLength, totalDigits, localName…); enum_values lists the allowed values of an enumeration type. xdto_property(type_id, object_id, ord, name, type, type_ns, lower_bound, upper_bound, nillable, form, extra, nested_type_id) — properties: lower_bound=1 = obligatory, upper_bound=-1 = a list, form = Attribute|Element, nested_type_id → an anonymous nested type, extra = the remaining attributes; type_id NULL = a property declared by the package itself, outside any type. xdto_import(object_id, ord, namespace) — the namespaces the package imports. Prefer xdto_of/find_xdto over querying these directly.
-- skd_query(object_id, ord, query) — report queries in the 1C query language (Russian keywords ВЫБРАТЬ/ИЗ/ГДЕ/СОЕДИНЕНИЕ/ОБЪЕДИНИТЬ).
-- Табличные макеты 1С — find_mxl, mxl_of. mxl_documents(id, object_id, source_format, schema_version, sha256, structure_sha256, height, column_count, document_json, original, error), mxl_areas(id, document_id, name, kind, begin_row, end_row, begin_col, end_col, column_set), mxl_parameters(id, document_id, name, kind, row_index, col_index, column_set), mxl_area_parameters(area_id, parameter_id), mxl_resources(id, document_id, sha256, data, ref), mxl_text(id, document_id, row_index, col_index, language, kind, text). Координаты с нуля. Поиск по словам через mxl_text_fts MATCH с rowid=mxl_text.id.
-- enum_value(object_id, ord, name, synonym) — enum values: name is the identifier (what Строка(Перечисление.Х.Значение) returns), synonym is the human-readable display string (NULL when absent/equal); an Enum with no rows here has no declared values. predefined(object_id, ord, parent_ord, uuid, name, code, display) — predefined elements (catalog items, chart-of-accounts accounts, characteristic-chart values) in depth-first order: parent_ord is the ord of the parent, and NULL only for the root node ('Счета'/'Элементы'), which is not an element; uuid identifies the element and is what a subconto kind points at; predefined_subconto(predefined_id, ord, uuid, kind_id, flags) — the subconto kinds of a predefined account: kind_id → the predefined element of the characteristic chart that names the kind, flags = 'Суммовой;Валютный;Количественный'; common_target(common_id, target_id) — objects a common attribute is attached to; subsystem_content — subsystem composition; source(file, created, root_type/root_name/root_uuid, file_size, file_sha256) — which .cf/.cfe/.epf the base was built from, when, and the SHA-256 of that file: equal digests identify the same source file; file.
-- form_attribute(form_id, ord, name, type_str, main_attr, saved_data) — a form's attributes (form_id → the form's meta_object.id): name is directly usable in the form module; main_attr=1 marks the main attribute (the form's owner object, or a dynamic list for list forms). form_command(form_id, ord, name, action, modifies_data) — form commands, action = the handler method in the form module. form_event(form_id, ord, event, handler) — form event handlers (handler = a method of the form module; event may be NULL for cf bases). form_parameter(form_id, ord, name, type_str, key_param) — form parameters. These are the names to resolve when reading/writing form-module code; object_card of a form prints them.
-- object_property(object_id, ord, name, value) — object link-properties: ScheduledJob name='MethodName' value='CommonModule.M.Method' (the handler the platform runs); FunctionalOption name='Location' / FunctionalOptionsParameter name='Use' (where the flag/parameter is stored); Constant/SessionParameter name='Type'; DocumentJournal name='RegisteredDocument' / Sequences name='Document' / Document name='RegisterRecord' — composition, one row per member (value = a path); Document.RegisterRecord = the registers a document posts to (which documents write to register X); CommonCommand name='CommandParameterType'; StyleItem name='Type'/'Value'; WSReference name='LocationURL'; HTTPService name='RootURL'; WebService name='Namespace'. object_card prints them.
-- http_method(object_id, ord, url_template, http_method, handler) — an HTTP service's REST API map: one row per method of each URL template; url_template = the URL pattern, http_method = GET/POST/…, handler = the method in the service module that handles it. webservice_operation(object_id, ord, name, procedure_name, return_type, transactioned) — a web service's operations: procedure_name = the handler method, return_type = the local return type name. object_card of a service prints them.
-- role_right(role_id, target_uuid, target_object_id, target_attr_id, target_tabular_id, sub_index, collection_uuid, target_flags, right_uuid, value, rls_text) — explicit role rights, SPARSE (no row = the right is not set); target_flags keeps the flags of the target record verbatim (their meaning is NOT confirmed — they only tell two targets sharing one uuid apart); role_rls_template(role_id, ord, name, text) — the role RLS templates; role_rights_state(role_id, version, parsed, targets, rights, rls_templates, error) — parsed=0 means the rights file could NOT be read (the reason is in error), which is not the same as a role without rights. Prefer role_rights / object_rights over querying these.
-- source(file, created, root_type/root_name/root_uuid, file_size, file_sha256, extractor_version, skipped_objects) — which .cf/.cfe/.epf the base was built from, when, the SHA-256 of that file, and the extractor version (confdb.__version__); equal digests identify the same source file. skipped_objects counts objects skipped during extraction. extractor_version NULL = the base was built before revision 7 (2026-10-09).
-
-1C QUERY LANGUAGE: Russian keywords, dotted paths, table names 'Справочник.Имя', 'Документ.Имя', 'РегистрСведений.Имя', 'РегистрНакопления.Имя.Обороты' (virtual tables: Остатки, Обороты, СрезПоследних…). Grouping clause is 'СГРУППИРОВАТЬ ПО' — the form 'СГРУППИРОВАНО' does NOT exist in the 1C query language. Example: ВЫБРАТЬ Т.Запасы.Номенклатура.Наименование ИЗ Документ.ЗаказПокупателя КАК Т ГДЕ Т.Сумма > 0.
-
-RECOMMENDED WORKFLOW to write a query or 1C code: 1) configuration_info to know which configuration and release you are in, find_objects to locate objects; 2) object_card for its fields, sections, references and the event subscriptions fired on it (the platform calls those handlers, so there is no call site to find in code); 3) skd_of / find_skd to see how THIS configuration queries the same tables (best examples); 4) find_methods — by mask for a name/signature/description, or by text to search INSIDE method bodies: that is how you find EVERY place touching something (all writes to a register, all calls of a common module, all uses of a field) without falling back to a full-text sql query, and every hit carries its module line number; find_methods(text='"Имя"') finds all places where a string literal is mentioned (useful for dynamic calls); then find_method_context for a window around the call you need (it also gives stable insertion markers) and get_method for the full body — reuse existing code instead of inventing; 5) check_query to validate your query before use, and check_syntax to validate the SYNTAX of any BSL module code before you deliver it — pass text=<the code you wrote> (an empty result means the grammar is correct; it also checks an existing module by path+code_name); add semantic=True to resolve the code against THIS configuration (missing/non-export common-module methods, nonexistent metadata objects like Справочники.Х, queries embedded in the module, client-to-server common module calls, unused local variables, deprecated/insecure global calls) — a separate ERROR/WARNING/INFO section. Syntax checking is now BUILT IN (native parser, no Java / no separate 1confdb-knw-lsp variant); 6) method_dependencies before porting code to another configuration (it lists everything the code needs there — including dynamic calls via Вычислить/Выполнить with string literals, resolved against the configuration's modules and objects); when several releases or extensions are open at once, pass scope=[aliases] — the exact combination of bases where missing dependencies may be resolved — and expect={alias: sha256-prefix from configuration_info} to pin snapshots: a dependency found only OUTSIDE the scope is reported as such, never silently borrowed from another release; callers=True adds the INBOUND call graph (who calls this method — each edge names the module line, its enclosing conditions and how it was resolved; event subscriptions and extension interceptions appear as PLATFORM links: registration is not an execution fact, string dispatch stays unconfirmed), depth=2..3 expands the graph transitively, diff_db=<alias> marks every graph node with whether the method changed vs another base; compare_object / extension_diff to see how two configurations differ; 7) method_result_schema when a stock function returns a temporary table and you need its columns; 8) role_rights / object_rights for access analysis — what a role is given and which roles carry explicit rights on an object (its fields and tabular sections included); effective_rights(roles=[…]) to combine several roles and see which role carries each right; role_diff(roles_a, roles_b) to see what one set has that another lacks; role_impact(role) or role_impact(roles_before, roles_after) to assess what methods, SKD queries, and programmatic checks lose a right when a role is narrowed — shows layers (static rights, RLS, programmatic checks as heuristic, UI visibility out of scope) and names the boundary of static analysis (privileged mode, dynamic calls).
-
-All tools are read-only. Prefer the dedicated tools over raw sql; use sql only for what is not covered. ANTI-LOOP: never issue more than two sql calls in a row — if sql did not answer the question, switch to the dedicated tools (find_objects, object_card, find_field, skd_of, refs_of). The schema is EXACTLY as documented above — never waste calls on PRAGMA / sqlite_master / schema guessing.
-
-SCHEMA REVISION: every base is stamped with the schema revision it was built with (PRAGMA user_version) and the extractor version (source.extractor_version, revision 7+); this server answers only bases of its own revision — db_list and db_open print it, configuration_info shows both. A base of another revision is NOT read at all: every data tool answers 'база устарела: … --force' (or '… обновите 1confdb-knw' for a base built by a newer extractor). That is a fact about the file, not a fault of the query — do not retry with other tools or with sql, report the revision and the re-extract command to the user. Bases built before revision 7 (2026-10-09) have extractor_version NULL."""
+limit задаёт размер страницы (обычно до 200), offset — смещение с нуля. Для продолжения сохраните фильтры и возьмите следующий offset из ответа. Для SQL: db_schema → sql (SELECT). При несовместимой ревизии следуйте подсказке db_list."""
 
 
 def _group_items(groups):
@@ -709,16 +671,13 @@ TARGETS_PER_ROLE = 12     # сколько целей объекта печат�
 # специальный uuid, встречающийся в Configuration.json и заголовках форм — не объект
 DE29_MARKER = 'de29c81d-d880-419b-8f65-cc49813f0e9a'
 
-RIGHTS_NOTE = ('право = имя права из словаря RIGHT_NAMES (35 из 66 UUID распознаны),'
-               ' для нераспознанных — первые 8 знаков UUID; значение — как в файле'
-               ' роли (1 или -1), смысл значения платформенным словарём не подтверждён')
+RIGHTS_NOTE = 'Права: имя или префикс UUID. Значения 1/-1 взяты из файла роли.'
 
 
 def _right_labels(rows):
     """'право Read=1; право Edit=-1' — из записей (uuid права, значение, RLS).
 
-    Префикс 'право' отделяет uuid вида права (platform right, 66 штук) от uuid цели
-    и uuid роли — три разных пространства, см. PRIMER ROLE RIGHTS.
+    Префикс 'право' отличает UUID вида права от UUID цели и роли.
     Если UUID есть в RIGHT_NAMES, показывается имя, иначе — первые 8 символов UUID.
     """
     from confdb.rights import RIGHT_NAMES
@@ -1526,8 +1485,8 @@ class McpServer:
                       (entry['handler'], entry['handler_method'])).fetchone()[0]
         return _subscription_lines(entry, bool(found), limit, offset, source)
 
-    def object_card(self, path, db=None, sections=None, limit=0, offset=0,
-                    source=None):
+    def object_card(self, path, db=None, sections=None, limit=20, offset=0,
+                    source=None, tabular=None):
         path = self.resolve_path(path, db)
         q = self.conn(db).execute
         row = q('SELECT type, type_ru, name, comment, header_json '
@@ -1545,7 +1504,12 @@ class McpServer:
                     'неизвестные разделы карточки: ' + ', '.join(sorted(unknown))
                     + '; доступны: ' + ', '.join(CARD_SECTIONS))
         else:
-            chosen = set(CARD_SECTIONS)
+            chosen = {'tabulars'} if tabular else set(CARD_SECTIONS)
+        if tabular and 'tabulars' not in chosen:
+            raise UserError('tabular требует раздел tabulars')
+        # Значение 0 сохраняет возможность получить поля целиком.
+        limit = page_limit(limit) if limit else 0
+        offset = page_offset(offset)
 
         def want(sec):
             return sec in chosen
@@ -1578,11 +1542,13 @@ class McpServer:
         kinds = (header_props.register_field_kinds(row[4])
                  if row[0] in _REGISTER_TYPES else {})
         if want('attrs'):
+            total_attrs = len(attrs)
+            page_attrs = attrs[offset:offset + limit] if limit else attrs[offset:]
             if kinds:
                 # у регистра измерения/ресурсы/реквизиты показываются раздельно:
                 # по плоскому списку не понять, что входит в ключ записи
                 groups = {}
-                for name, tstr in attrs:
+                for name, tstr in page_attrs:
                     groups.setdefault(kinds.get(name, 'Прочие поля'), []).append(
                         f'{name}: {ru_type_str(tstr) or "тип не извлечён"}')
                 for kind in header_props.REGISTER_KINDS + ('Прочие поля',):
@@ -1604,8 +1570,10 @@ class McpServer:
                                    'наследуются) либо отсутствуют')
                 else:
                     out.append('Реквизиты: ' + ('; '.join(
-                        f'{n}: {ru_type_str(t) or "тип не извлечён"}' for n, t in attrs)
-                        if attrs else 'нет'))
+                        f'{n}: {ru_type_str(t) or "тип не извлечён"}' for n, t in page_attrs)
+                        if page_attrs else ('вне страницы' if attrs else 'нет')))
+            if offset or len(page_attrs) < total_attrs:
+                out.append('Реквизиты: ' + page_note(total_attrs, offset, len(page_attrs)))
             # стандартные реквизиты платформы (Код/Наименование/Номер…): их
             # наличие задаёт заголовок, и у объектов с длиной кода 0 реквизита
             # Код нет — карточка показывает применимый набор (2026-12-15)
@@ -1623,12 +1591,16 @@ class McpServer:
             if want('tabulars') else []
         tab_sections = {}
         for sec, fname, ftype in tabs:
+            if tabular and sec.casefold() != tabular.casefold():
+                continue
             # у секции без извлечённых полей LEFT JOIN даёт одну строку с NULL:
             # это не поле с именем None, а отсутствующий состав
             tab_sections.setdefault(sec, [])
             if fname is not None:
                 tab_sections[sec].append(
                     f'{fname}: {ru_type_str(ftype) or "тип не извлечён"}')
+        if tabular and not tab_sections:
+            out.append(f'Табличная часть {tabular} не найдена. Список — sections=tabulars.')
         # сколько полей объявляет сама конфигурация — без этого пустую секцию
         # не отличить от пробела извлечения
         declared = tabular_field_counts(row[4]) if want('tabulars') else {}
@@ -1636,10 +1608,9 @@ class McpServer:
             if fields:
                 # пагинация полей секции (limit/offset) — для очень длинных
                 # табличных частей; без limit печатаются все поля
-                if limit and limit > 0:
-                    shown = fields[offset:offset + limit]
-                    tail = (f' (показано {offset + 1}–{offset + len(shown)} '
-                            f'из {len(fields)}; limit/offset)')
+                if offset or (limit and len(fields) > limit):
+                    shown = fields[offset:offset + limit] if limit else fields[offset:]
+                    tail = f' ({page_note(len(fields), offset, len(shown))})'
                     out.append(f'Табличная часть {sec}: '
                                + ('; '.join(shown) if shown
                                   else 'поля вне диапазона offset') + tail)
@@ -1702,21 +1673,20 @@ class McpServer:
             'JOIN meta_attribute a ON a.id=r.attribute_id '
             'JOIN meta_object v ON v.id=a.object_id '
             'JOIN meta_object t ON t.id=r.object_id '
-            'WHERE v.path=? AND t.path IS NOT NULL LIMIT 12', (path,))] \
+            'WHERE v.path=? AND t.path IS NOT NULL ORDER BY t.path LIMIT 13', (path,))] \
             if want('refs') else []
         if fwd:
-            out.append('Ссылается на: ' + ', '.join(ru_path(p) for p in fwd))
+            out.append('Ссылается на: ' + ', '.join(ru_path(p) for p in fwd[:12])
+                       + (' … (все — refs_of)' if len(fwd) > 12 else ''))
         rev = [r[0] for r in q(
             'SELECT DISTINCT v.path FROM attribute_ref r '
             'JOIN meta_attribute a ON a.id=r.attribute_id '
             'JOIN meta_object v ON v.id=a.object_id '
             'JOIN meta_object t ON t.id=r.object_id '
-            'WHERE t.path=? LIMIT 12', (path,))] if want('refs') else []
+            'WHERE t.path=? ORDER BY v.path LIMIT 13', (path,))] if want('refs') else []
         if rev:
-            out.append('На него ссылаются: ' + ', '.join(ru_path(p) for p in rev))
-        if sections:
-            out.append('Разделы: ' + ', '.join(sorted(chosen))
-                       + ' (полная карточка — без sections)')
+            out.append('На него ссылаются: ' + ', '.join(ru_path(p) for p in rev[:12])
+                       + (' … (все — refs_of)' if len(rev) > 12 else ''))
         return '\n'.join(out)
 
     @staticmethod
@@ -2044,7 +2014,7 @@ class McpServer:
             env = _json_envelope('compare_object', meta_l, data,
                                  status=status, completeness=completeness,
                                  limits=incomplete)
-            return json.dumps(env, ensure_ascii=False, indent=2)
+            return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
 
         head = [f'Сравнение объекта: {title}',
                 f'  {left_alias}: {self.dbs[left_alias]["path"]} '
@@ -2192,7 +2162,7 @@ class McpServer:
                 status='incomplete' if incomplete else 'ok', limits=incomplete,
                 completeness={'total': len(rows), 'shown': len(page), 'offset': offset,
                               'next_offset': end if page and end < len(rows) else None})
-            return json.dumps(env, ensure_ascii=False, indent=2)
+            return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
 
         out = [f'Сравнение конфигураций: {left_alias} ↔ {right_alias}',
                f'  {left_alias}: {meta[left_alias]["path"]}',
@@ -2398,7 +2368,7 @@ class McpServer:
                     'role_rights', meta,
                     {'error': f'роль не найдена: {role}'},
                     status='error')
-                return json.dumps(env, ensure_ascii=False, indent=2)
+                return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
             return (f'роль не найдена: {role} (список ролей:'
                     ' find_objects(mask="", type="Role"))')
         q = conn.execute
@@ -2433,7 +2403,7 @@ class McpServer:
                         status='incomplete',
                         completeness=json_completeness,
                         limits=['данные недоступны: файл прав не прочитан'])
-                    return json.dumps(env, ensure_ascii=False, indent=2)
+                    return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
                 return '\n'.join(out)
             if not rights_count:
                 out.append('явных записей прав нет: права роли не заданы'
@@ -2444,7 +2414,7 @@ class McpServer:
                         'role_rights', meta,
                         {'targets': [], 'role': ru_path(path)},
                         status='ok', completeness=json_completeness)
-                    return json.dumps(env, ensure_ascii=False, indent=2)
+                    return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
                 return '\n'.join(out)
             if templates:
                 names = [r[0] for r in q(
@@ -2569,7 +2539,7 @@ class McpServer:
                 status=json_status,
                 completeness=json_completeness,
                 limits=json_limits)
-            return json.dumps(env, ensure_ascii=False, indent=2)
+            return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
         return '\n'.join(out)
 
     def object_rights(self, path, role=None, limit=50, offset=0, db=None,
@@ -2595,7 +2565,7 @@ class McpServer:
                     'object_rights', meta,
                     {'error': f'объект не найден: {path}'},
                     status='error')
-                return json.dumps(env, ensure_ascii=False, indent=2)
+                return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
             return f'объект не найден: {path}'
         oid, path = row
         out = [ru_path(path)]
@@ -2612,7 +2582,7 @@ class McpServer:
                         'object_rights', meta,
                         {'error': f'роль не найдена: {role}'},
                         status='error')
-                    return json.dumps(env, ensure_ascii=False, indent=2)
+                    return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
                 return f'роль не найдена: {role}'
             only_role = q('SELECT id FROM meta_object WHERE path=?',
                           (role_path,)).fetchone()[0]
@@ -2759,7 +2729,7 @@ class McpServer:
                 status='ok',
                 completeness=completeness,
                 limits=json_limits)
-            return json.dumps(env, ensure_ascii=False, indent=2)
+            return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
         return '\n'.join(out)
 
     def effective_rights(self, roles, path=None, limit=50, offset=0, db=None,
@@ -2780,7 +2750,7 @@ class McpServer:
                     'effective_rights', meta,
                     {'error': 'roles: требуется непустой список имён ролей'},
                     status='error')
-                return json.dumps(env, ensure_ascii=False, indent=2)
+                return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
             return 'roles: требуется непустой список имён ролей'
         conn = self.conn(db)
         q = conn.execute
@@ -2813,7 +2783,7 @@ class McpServer:
                     {'error': f'ни одна роль не найдена{tail}',
                      'missing_roles': missing},
                     status='error')
-                return json.dumps(env, ensure_ascii=False, indent=2)
+                return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
             return f'ни одна роль не найдена{tail}'
         # фильтр по объекту, если path задан
         where = ''
@@ -2829,7 +2799,7 @@ class McpServer:
                         'effective_rights', meta,
                         {'error': f'объект не найден: {path}'},
                         status='error')
-                    return json.dumps(env, ensure_ascii=False, indent=2)
+                    return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
                 return f'объект не найден: {path}'
             target_oid = row[0]
             where = ' WHERE r.target_object_id=?'
@@ -2974,7 +2944,7 @@ class McpServer:
                 status=status,
                 completeness=completeness,
                 limits=json_limits)
-            return json.dumps(env, ensure_ascii=False, indent=2)
+            return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
         return '\n'.join(out)
 
     def role_diff(self, roles_a, roles_b, limit=50, offset=0, db=None, full=False):
@@ -3483,19 +3453,24 @@ class McpServer:
                  'entries': json_entries},
                 completeness=completeness,
                 limits=json_limits)
-            return json.dumps(env, ensure_ascii=False, indent=2)
+            return json.dumps(env, ensure_ascii=False, separators=(',', ':'))
         return '\n'.join(out)
 
-    def module_outline(self, path, code_name='obj', exclude=None, db=None):
+    def module_outline(self, path, code_name='obj', exclude=None, db=None,
+                       limit=60, offset=0):
         path = self.resolve_path(path, db)
         row = self.conn(db).execute(
             'SELECT m.body FROM module m JOIN meta_object o ON o.id=m.object_id '
             'WHERE o.path=? AND m.code_name=?', (path, code_name)).fetchone()
         if not row or not row[0]:
             return f'модуль не найден: {path} ({code_name})'
-        if exclude:
-            return _outline_exclude(row[0], str(exclude))
-        return row[0]
+        text = _outline_exclude(row[0], str(exclude)) if exclude else row[0]
+        offset = page_offset(offset)
+        lines = text.splitlines()
+        if not offset and (not limit or len(lines) <= page_limit(limit)):
+            return text
+        page = lines[offset:offset + page_limit(limit)] if limit else lines[offset:]
+        return '\n'.join(page + [page_note(len(lines), offset, len(page), ' строк оглавления')])
 
     def _method_row(self, path, code_name, name, db=None):
         """Строка метода: kind, name, signature, directives, description, body,
@@ -3947,8 +3922,8 @@ class McpServer:
         parts.append('тело:\n' + row[5])
         return '\n'.join(parts)
 
-    def find_method_context(self, path, code_name, name, match='', before=20,
-                            after=20, limit=3, offset=0, db=None):
+    def find_method_context(self, path, code_name, name, match='', before=8,
+                            after=8, limit=3, offset=0, db=None):
         """Фрагмент тела метода вокруг вхождения match + маркеры точки вставки."""
         row = self._method_row(path, code_name, name, db)
         if not row:
@@ -4277,7 +4252,7 @@ class McpServer:
         return ' AND mt.id IN (SELECT id FROM temp._fts_hits)', []
 
     def find_methods(self, mask='', text='', path=None, limit=20, offset=0,
-                     scope='all', db=None, fts_syntax=False):
+                     scope='all', db=None, fts_syntax=False, snippets=1):
         """Поиск методов: mask — имя/сигнатура/описание, text — подстрока в теле.
 
         text по умолчанию БУКВАЛЬНЫЙ фрагмент (спецсимволы FTS не интерпретируются,
@@ -4303,6 +4278,8 @@ class McpServer:
         if scope not in ('all', 'code', 'strings', 'no_comments'):
             raise UserError('scope должен быть all, code, strings или '
                             'no_comments')
+        if not 0 <= snippets <= 10:
+            raise UserError('snippets должен быть от 0 до 10')
         path = self.resolve_path(path, db) if path else None
         limit, offset = page_limit(limit), page_offset(offset)
         like = f'%{mask}%'
@@ -4360,7 +4337,7 @@ class McpServer:
         rows = conn.execute(
             'SELECT o.path, m.code_name, mt.kind, mt.name, mt.signature, '
             'mt.directives, mt.description'
-            + (', mt.body, mt.line_start' if text else '')
+            + (', mt.body, mt.line_start' if text and snippets else '')
             + tables + cond
             # порядок по первичному ключу: writer вставляет методы вдоль
             # объектов и модулей, поэтому выдача читается так же, как
@@ -4375,17 +4352,16 @@ class McpServer:
             line = f'{ru_path(p)} ({code}) — {kind} {name}({sig})'
             if dirs:
                 line += f' [{dirs}]'
-            if text:
-                hits = body_hits(row[7] or '', text, row[8] or 1, scope=scope)
+            if text and snippets:
+                hits = body_hits(row[7] or '', text, row[8] or 1, limit=snippets, scope=scope)
                 if hits:
                     line += '\n    ' + '\n    '.join(hits)
-            elif desc:
+            elif not text and desc:
                 line += ' | ' + desc.splitlines()[0][:80]
             out.append(line)
         out.append('… ' + page_note(total, offset, len(rows)))
-        if text:
-            out.append('тело метода целиком — get_method, окно строк вокруг '
-                       'нужного вызова — find_method_context')
+        if text and not offset:
+            out.append('тело метода целиком — get_method, фрагмент — find_method_context')
         return '\n'.join(out)
 
     def form_bsl(self, path, limit=100, offset=0, db=None, full=False):
@@ -4481,19 +4457,22 @@ class McpServer:
 
     def skd_search(self, text='', features='', limit=20, offset=0, db=None):
         from . import skd_tools
+        limit, offset = page_limit(limit), page_offset(offset)
         try:
-            return skd_tools.result(skd_tools.search(
-                self.conn(db), text, features, page_limit(limit), page_offset(offset)))
+            data = skd_tools.search(self.conn(db), text, features, limit, offset)
+            return skd_tools.result(data, limit, offset)
         except (ValueError, OSError) as exc:
             raise UserError(str(exc)) from exc
 
     def skd_read(self, path, section='summary', name=None, dataset=None, variant=None,
                  find=None, limit=25, offset=0, db=None):
         from . import skd_tools
+        limit, offset = page_limit(limit), page_offset(offset)
         try:
-            return skd_tools.result(skd_tools.read(
+            data = skd_tools.read(
                 self.conn(db), path, section, name, dataset, variant, find,
-                page_limit(limit), page_offset(offset)))
+                limit, offset)
+            return skd_tools.result(data, limit, offset)
         except (ValueError, OSError) as exc:
             raise UserError(str(exc)) from exc
 
@@ -4835,6 +4814,31 @@ class McpServer:
             out.append('  не проверяется: платформенный API (типы/методы/свойства'
                        ' — syntax_search/syntax_card), атрибуты форм вне модуля'
                        ' формы, динамически собираемые имена и запросы')
+        return '\n'.join(out)
+
+    def db_schema(self, tables=None, db=None):
+        """Имена таблиц или столбцы и внешние ключи выбранных таблиц."""
+        conn = self.conn(db)
+        available = {name.casefold(): name for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name")
+            if not name.startswith(('sqlite_', FTS_TABLE + '_'))}
+        if not tables:
+            return 'Таблицы: ' + ', '.join(available.values())
+        names = list(dict.fromkeys(part.strip().casefold()
+                                   for part in tables.split(',') if part.strip()))
+        if not 1 <= len(names) <= 8:
+            raise UserError('укажите от 1 до 8 таблиц через запятую')
+        out = []
+        for key in names:
+            name = available.get(key)
+            if name is None:
+                raise UserError(f'таблица «{key}» не найдена. Список — db_schema без tables.')
+            columns = conn.execute('SELECT name, type, pk FROM pragma_table_info(?)', (name,))
+            out.append(name + '(' + ', '.join(
+                f'{col} {typ}' + (' PK' if pk else '') for col, typ, pk in columns) + ')')
+            links = conn.execute(
+                'SELECT "from", "table", "to" FROM pragma_foreign_key_list(?)', (name,))
+            out.extend(f'  {source} → {target}.{column}' for source, target, column in links)
         return '\n'.join(out)
 
     def sql(self, query, db=None):
@@ -5267,7 +5271,7 @@ def call_with_retry(fn, *args, **kwargs):
 
 
 def _db_header(server, alias, groups=None):
-    """Заголовок секции ответа: '=== группа X / база Y (путь) ==='.
+    """Заголовок секции ответа: '=== группа X / база Y ==='.
 
     `groups=None` — назвать группы, в которые база входит: деление на группы
     должно быть видно и в ответе на запрос к одной базе. `groups=[]` — не
@@ -5280,7 +5284,7 @@ def _db_header(server, alias, groups=None):
         prefix = f'группы {", ".join(names)} / '
     else:
         prefix = ''
-    return f'=== {prefix}база {alias} ({server.dbs[alias]["path"]}) ==='
+    return f'=== {prefix}база {alias} ==='
 
 
 def _failure_note(err):
@@ -5539,7 +5543,10 @@ class Tool:
         result = call_with_retry(self.fn, server, **args)
 
         # Если у инструмента есть параметр db — добавляем заголовок с идентификатором базы
-        if has_db and not body_only:
+        has_envelope = args.get('format') == 'json' and result.startswith('{')
+        # Автономная проверка текста работает и без открытой базы.
+        has_target = bool(server.dbs or db)
+        if has_db and has_target and not body_only and not has_envelope:
             alias = server._alias(args.get('db'))  # разрешает None → активная база
             return _db_header(server, alias) + '\n' + result
 
@@ -5547,202 +5554,106 @@ class Tool:
 
 
 def _schema(props, required=()):
-    return {'type': 'object', 'properties': props, 'required': list(required)}
+    schema = {'type': 'object', 'properties': props}
+    if required:
+        schema['required'] = list(required)
+    return schema
 
 
 _STR = {'type': 'string'}
 _INT = {'type': 'integer'}
 _BOOL = {'type': 'boolean'}
-_DB = {'type': 'string',
-       'description': 'Alias of the knowledge base to query INSTEAD of the '
-                      'active one (see db_list). Omit to use the active base. '
-                      "Special value '*': run the tool on EVERY open base at "
-                      'once; the answer comes back sectioned per base — note '
-                      'that it ignores the group division, so use group=* '
-                      'when the bases must stay separated by group.'}
-_GROUP = {'type': 'string',
-          'description': 'Name of the configuration group to query SEPARATELY '
-                         'from the other open groups (group_list names them). '
-                         'A group bundles related databases (main config + '
-                         'extensions + processors). When specified, the tool '
-                         'runs on ALL databases of that group and the answer '
-                         'is sectioned per database, each section headed with '
-                         "the group and the base. Special value '*': run on "
-                         'every group at once, keeping the groups apart. Takes '
-                         'priority over the db parameter; when omitted, only '
-                         'the ACTIVE base is queried (not the whole group).'}
-_LIMIT = {'type': 'integer',
-          'description': 'Page size, 1..200. When the search has more hits '
-                         'than one page, read the next page with offset '
-                         'instead of raising limit.'}
-_OFFSET = {'type': 'integer',
-           'description': 'Hits of the SAME search to skip, i.e. the start of '
-                          'the page (default 0 = the first page). The answer '
-                          'ends with the total hit count, the range shown and '
-                          'the offset to pass for the next page; the order of '
-                          'hits is stable, so pages never overlap or skip.'}
-_FORMAT = {'type': 'string', 'enum': ['text', 'json'],
-           'description': 'Output format: "text" (default, human-readable) '
-                          'or "json" (structured JSON envelope with db metadata,'
-                          ' completeness counters and pagination limits).'}
+_DB = {'type': 'string', 'description': 'Алиас из db_list'}
+_GROUP = {'type': 'string', 'description': 'Имя из group_list'}
+_LIMIT = _INT
+_OFFSET = _INT
+_FORMAT = {'type': 'string', 'enum': ['text', 'json']}
 
 TOOLS = [
     Tool('find_objects',
-         'Search metadata objects by name or path substring. Returns '
-         "configurator-style dotted paths ('Справочник.Имя') with Russian and "
-         'English type labels. First step for anything: locate '
-         'справочник/документ/регистр by its Russian name.',
+         "Найти объект по части имени или пути. Результат даёт точный path для других "
+         "инструментов. type — класс, например Catalog.",
          _schema({'mask': _STR, 'type': _STR, 'limit': _LIMIT,
                   'offset': _OFFSET, 'db': _DB, 'group': _GROUP}, ('mask',)),
          McpServer.find_objects),
     Tool('object_card',
-         "Full 'passport' of one object in a single call: type, header "
-         'attributes with types, tabular sections with their fields, the event '
-         'subscriptions the platform fires on this object, modules, '
-         'SKD query count, forward/reverse references. For an '
-         'EventSubscription: its event, handler module.method and source '
-         'objects; for an ExchangePlan: the objects it synchronizes. '
-         'Use right after find_objects. LARGE cards: sections=<comma list> '
-         'returns only the chosen parts (attrs, tabulars, enum, forms, props, '
-         'api, predefined, subscriptions, modules, children, skd, xdto, refs; '
-         'the header passport always prints); limit/offset paginate the fields '
-         'of each tabular section AND the source list of an EventSubscription '
-         '(so a long source list can be read fully). source=<object path '
-         "substring> filters a subscription's sources and states whether that "
-         'object is in the subscription. For HTTP services the api section lists '
-         'each route (verb, URL template, handler) and the module methods NOT '
-         'bound to any route. The attrs section also lists the PLATFORM STANDARD '
-         'attributes that actually apply to this object (for a catalog: Ссылка, '
-         'Код, Наименование, Родитель, ЭтоГруппа, Владелец, ПометкаУдаления, '
-         'Предопределенный, ИмяПредопределенныхДанных; for a document: Номер, '
-         'Дата, Проведен…), derived from the header settings — a catalog with '
-         'code length 0 has NO Код attribute and the card says so explicitly. '
-         'Never assume Код/Наименование/Номер always exist: read them from this '
-         'line, not from general 1C knowledge.',
+         "Поля, типы, табличные части, модули и другое содержимое объекта. sections выбирает "
+         "разделы: attrs, tabulars, enum, forms, props, api, predefined, subscriptions, "
+         "modules, children, skd, xdto, refs. tabular выбирает одну табличную часть. "
+         "limit/offset листают поля и источники подписки. limit=20 по умолчанию, 0 — все поля. source "
+         "проверяет объект среди источников подписки.",
          _schema({'path': _STR, 'sections': _STR, 'limit': _INT, 'offset': _INT,
-                  'source': _STR,
+                  'source': _STR, 'tabular': _STR,
                   'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.object_card),
     Tool('object_tree',
-         "Browse the metadata tree 'as in the configurator' (subsystems, "
-         'nested forms/commands). path empty = configuration root.',
+         "Дерево объектов до depth уровней. Пустой path — корень конфигурации.",
          _schema({'path': _STR, 'depth': _INT, 'db': _DB, 'group': _GROUP}),
          McpServer.object_tree),
     Tool('find_field',
-         'Reverse search: which objects contain a field/tabular-section field '
-         'with this name. Use to discover join paths between tables.',
+         "Найти объекты и табличные части, содержащие поле по имени.",
          _schema({'name': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'db': _DB, 'group': _GROUP}, ('name',)),
          McpServer.find_field),
     Tool('refs_of',
-         "Reference links of an object via attribute types: forward ('on what "
-         "it references') and reverse ('who references it') — impact analysis. "
-         'limit/offset page each of the two lists separately.',
+         "Ссылки через типы реквизитов. direction: forward — исходящие, reverse — входящие, both — оба "
+         "списка. limit/offset применяются к каждому списку.",
          _schema({'path': _STR, 'direction': _STR, 'limit': _LIMIT,
                   'offset': _OFFSET, 'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.refs_of),
     Tool('role_rights',
-         'Explicit rights of ONE role (from Role.0.c1brace): a line per target — '
-         'the object itself, one of its attributes / tabular-section fields, or '
-         'one of its tabular sections — with the rights set on it and their '
-         'record-level restriction (RLS) text, plus the role RLS templates. '
-         'Storage is SPARSE: a target absent from the answer means the right is '
-         'NOT SET for this role, never "denied". A right is named by the first 8 '
-         'hex chars of its platform uuid and its value is printed exactly as '
-         'stored (1 or -1): the configuration holds no right names, so do not '
-         'present them as "Чтение"/"Запись" — the dictionary is not confirmed. '
-         'Says "данные недоступны" (with the reason) when the rights file could '
-         'not be read, which is NOT the same as an empty list. Pages targets.',
+         "Явные права роли и шаблоны RLS. Страницы по целям. full=true раскрывает тексты RLS.",
          _schema({'role': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'db': _DB, 'group': _GROUP, 'full': _BOOL,
                   'format': _FORMAT}, ('role',)),
          McpServer.role_rights),
     Tool('object_rights',
-         'Which roles carry explicit rights on an OBJECT — its attributes, '
-         'tabular-section fields and tabular sections included, because they '
-         'belong to the same object. One line per role with its targets and '
-         'rights (same sparse rule, same uuid/value caveat as role_rights). Pass '
-         'role to see one role-object pair in full. The answer also names how '
-         'many roles have UNREADABLE rights files: they are missing from the '
-         'list for that reason, not because they deny access. Use it for access '
-         'analysis ("who can work with this catalog"). Pages roles.',
+         "Роли с явными правами на объект и его поля. Страницы по ролям. role сужает выдачу "
+         "до одной роли.",
          _schema({'path': _STR, 'role': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'db': _DB, 'group': _GROUP, 'full': _BOOL,
                   'format': _FORMAT}, ('path',)),
          McpServer.object_rights),
     Tool('effective_rights',
-         'Effective (combined) rights of SEVERAL roles on an object or across '
-         'the whole configuration. For each target (object, its attribute, '
-         'tabular section field, or tabular section) and each right — shows '
-         'which roles carry it. Storage is SPARSE: absence of a record means '
-         'the right is NOT SET, never "denied". Roles with parsed=0 (unreadable '
-         'rights file) are counted as incomplete input. Values (1/-1) are '
-         'printed as-is — the platform dictionary of 66 right kinds is NOT '
-         'confirmed. Pass full=True to lift RLS text truncation. Boundary of '
-         'static analysis: privileged mode (ПривилегированныйРежим), '
-         'programmatic checks (ПравоДоступа), and UI visibility are NOT '
-         'reflected.',
+         "Объединить явные права нескольких ролей и указать, какие роли дают каждое право. "
+         "path сужает выдачу до объекта. full=true раскрывает RLS.",
          _schema({'roles': {'type': 'array', 'items': _STR}, 'path': _STR,
                   'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP,
                   'full': _BOOL, 'format': _FORMAT}, ('roles',)),
          McpServer.effective_rights),
     Tool('role_diff',
-         'Diff of TWO role sets: which (target, right) pairs exist only in set A, '
-         'only in set B, or in both. Useful for "what will be lost if I narrow the '
-         'role?" or "what does this extension role add?". Each set is a list of '
-         'role names; rights are unified within each set (sparse: absence means '
-         'NOT SET). Pages the diff (only-A entries first, then only-B).',
+         "Сравнить два набора ролей в одной базе. Показывает добавленные и убранные права и "
+         "отличия RLS.",
          _schema({'roles_a': {'type': 'array', 'items': _STR},
                   'roles_b': {'type': 'array', 'items': _STR},
                   'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP,
                   'full': _BOOL}, ('roles_a', 'roles_b')),
          McpServer.role_diff),
     Tool('role_impact',
-         'Impact analysis: what objects, methods, and SKD queries lose a right '
-         'when a role is narrowed or excluded. Pass either role (single role) or '
-         'roles_before/roles_after (two sets). For each lost target shows which '
-         'methods reference it, which SKD queries use it, and where programmatic '
-         'access checks (ПравоДоступа) are found (heuristic). Layers: static '
-         'rights, RLS, programmatic checks (heuristic), UI visibility (out of '
-         'scope). Boundary: privileged mode not extracted, dynamic calls not '
-         'analyzed.',
+         "Оценить затронутые объекты, методы и запросы СКД при изменении прав. Задайте role "
+         "или roles_before/roles_after. Программные проверки ищутся эвристически.",
          _schema({'role': _STR, 'roles_before': {'type': 'array', 'items': _STR},
                   'roles_after': {'type': 'array', 'items': _STR}, 'path': _STR,
                   'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP,
                   'full': _BOOL, 'format': _FORMAT}, ()),
          McpServer.role_impact),
     Tool('module_outline',
-         'Table of contents of a 1C module: signatures, comments, #Если '
-         "regions, WITHOUT method bodies. code_name: 'obj' (object module), "
-         "'mgr' (manager module) etc. Cheap way to inspect a module. "
-         "exclude=<substring> hides methods whose NAME contains it "
-         "(e.g. exclude='_old' to skip legacy methods); the answer reports "
-         'how many were hidden.',
+         "Постраничное оглавление модуля с сигнатурами и комментариями. code_name: obj, mgr "
+         "или код из object_card. exclude скрывает методы по подстроке имени. limit/offset в "
+         "строках. limit=60 по умолчанию, 0 — полный текст.",
          _schema({'path': _STR, 'code_name': _STR, 'exclude': _STR,
-                  'db': _DB, 'group': _GROUP}, ('path',)),
+                  'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.module_outline),
     Tool('get_method',
-         'Full source of one procedure/function: signature, directives '
-         '(&НаСервере…), description comment and body. If the method is an '
-         'event-subscription handler, the answer names the subscriptions that '
-         'call it — the platform calls those, so no call site exists in code. '
-         'Use after find_methods/module_outline. For automated comparisons '
-         'set body_only=true: content[0].text is the exact stored BSL body '
-         'from declaration through EndProcedure/EndFunction. Targets one '
-         'database (active or db=<alias>); failures set isError.',
+         "Исходник метода с директивами, описанием и подписками. body_only=true отдаёт точный "
+         "BSL в content[0].text для одной базы.",
          _schema({'path': _STR, 'code_name': _STR, 'name': _STR,
                   'body_only': _BOOL, 'db': _DB, 'group': _GROUP},
                  ('path', 'code_name', 'name')),
          McpServer.get_method),
     Tool('find_method_context',
-         'A WINDOW into a method body instead of the whole body: lines around '
-         'each occurrence of match, with the module line numbers, plus stable '
-         'insertion markers (the previous and the next statement). Cheaper '
-         'than get_method on a big method and the right way to pick a place '
-         'to insert code. before/after = how many lines to show (default 20). '
-         'Occurrences are PAGED (limit, default 3): the answer ends with the '
-         'total count and the offset of the next page, so every occurrence '
-         'stays readable without refining match.',
+         "Окно BSL вокруг каждого match с номерами строк и маркерами вставки. before/after — "
+         "размер окна (по 8 строк). limit/offset листают вхождения. Пустой match показывает начало.",
          _schema({'path': _STR, 'code_name': _STR, 'name': _STR,
                   'match': _STR, 'before': _INT, 'after': _INT,
                   'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB,
@@ -5750,32 +5661,10 @@ TOOLS = [
                  ('path', 'code_name', 'name')),
          McpServer.find_method_context),
     Tool('method_dependencies',
-         'Static analysis of ONE method: its parameters, the common modules it '
-         'calls (and whether those methods exist and are Экспорт), the '
-         'metadata it touches (Справочники.Х, Документы.Х…), the tables and '
-         'fields of the queries inside it (each query is validated), and what '
-         'could not be resolved. When other knowledge bases are open, '
-         'references missing from this base are looked up there too and the '
-         'answer names the base each one was found in. Pass scope=[aliases] '
-         'to pin the RESOLUTION AREA to an explicit combination (main '
-         'configuration + extensions, e.g. one release): a dependency found '
-         'ONLY outside the scope is reported as such and never counts as '
-         'available, a hit in several scope bases is reported as ambiguous. '
-         'Pass expect={alias: file_sha256 or prefix} (ids from '
-         'configuration_info) to pin exact snapshots: a base whose stored '
-         'fingerprint differs is refused (queried base) or excluded from the '
-         'area (scope base). CALL GRAPH: callers=True adds the inbound graph '
-         '(who calls this method) and depth=2..3 expands the traversal; every '
-         'edge carries the module line, the enclosing conditions '
-         '(#Если/block, static approximation) and HOW it was resolved — '
-         'direct common-module call, plain same-module call, unconfirmed '
-         'object call, string dispatch via Вычислить/Выполнить (kept '
-         'UNCONFIRMED — an unknown dynamic target stays unknown), or a '
-         'PLATFORM link (event subscription, extension interception — '
-         'registration is not an execution fact). diff_db=<alias> marks every '
-         'graph node with whether that method changed vs the other base. '
-         'Use it before porting a customization to '
-         'another configuration — it lists everything the code needs there.',
+         "Статические зависимости метода, включая метаданные и запросы. scope задаёт "
+         "допустимые базы, expect закрепляет их SHA-256. callers=true добавляет входящий "
+         "граф, depth=2..3 расширяет обход, diff_db отмечает изменения. Динамические цели "
+         "могут быть неизвестны.",
          _schema({'path': _STR, 'code_name': _STR, 'name': _STR,
                   'scope': {'type': 'array', 'items': _STR},
                   'expect': {'type': 'object'},
@@ -5784,124 +5673,79 @@ TOOLS = [
                  ('path', 'code_name', 'name')),
          McpServer.method_dependencies),
     Tool('method_result_schema',
-         'Best-effort shape of the value a method RETURNS: columns added with '
-         'Колонки.Добавить, keys of Новая Структура, and the result columns of '
-         'the queries in the body (aliases / field names). Use it when a stock '
-         'function returns a temporary table and you need to know its columns '
-         'without guessing. HEURISTIC: names built at runtime are reported as '
-         'dynamic, and the answer says what it could not see.',
+         "Предполагаемая схема результата метода по колонкам, структурам и запросам. "
+         "Динамические имена помечаются.",
          _schema({'path': _STR, 'code_name': _STR, 'name': _STR, 'db': _DB, 'group': _GROUP},
                  ('path', 'code_name', 'name')),
          McpServer.method_result_schema),
     Tool('find_methods',
-         'Search 1C methods. mask = substring of name/signature/description '
-         "(e.g. 'ПриПроведении') — reuse existing code instead of inventing. "
-         'text = substring inside method BODIES: the way to find EVERY place '
-         'that touches something (all writes to a register, all calls of a '
-         'common module, all uses of a field) without falling back to sql — '
-         'each hit comes with its module line number and the line itself. '
-         'mask and text may be combined; path narrows the search to one object '
-         'and ALL its modules — the object itself plus its forms, commands and '
-         'other subobjects. scope narrows WHERE in the body a text hit '
-         "counts: 'all' (default), 'code' = executable code only (ignores "
-         "comments AND string literals — e.g. skip task-tracker links in "
-         "comments), 'strings' = string literals only, 'no_comments' = code + "
-         'strings. Body search is case-insensitive and scans '
-         'every method, so it takes seconds on a large base. text is a LITERAL '
-         'fragment by default — FTS special characters and embedded quotes are '
-         "matched as-is (e.g. text='\"Отбор.Услуга\"' finds that string literal); "
-         'set fts_syntax=true to interpret text as a raw FTS5 query (AND/OR/NEAR, '
-         'prefixes). Hits are paged: '
-         'the answer ends with the total count and the offset of the next '
-         'page, so page through a broad search instead of raising limit.',
+         "mask ищет имя, сигнатуру или описание. text ищет буквальную подстроку в теле. path "
+         "включает модули объекта и подобъектов. scope фильтрует область BSL. fts_syntax=true "
+         "включает FTS5. snippets — число строк на метод (по умолчанию 1), больше контекста в "
+         "find_method_context.",
          _schema({'mask': _STR, 'text': _STR, 'path': _STR, 'limit': _LIMIT,
                   'offset': _OFFSET,
                   'scope': {'type': 'string',
                             'enum': ['all', 'code', 'strings', 'no_comments']},
-                  'fts_syntax': _BOOL,
+                  'fts_syntax': _BOOL, 'snippets': _INT,
                   'db': _DB, 'group': _GROUP}),
          McpServer.find_methods),
     Tool('form_bsl',
-         'Показать макет управляемой формы как процедуру BSL. Путь самой формы '
-         'из find_objects, например Справочник.Организации.ФормаЭлемента. '
-         'Элементы, родители, пути к данным, реквизиты, команды и обработчики. '
-         'По Form.xml или частично по elem.json из CF/CFE/EPF. По умолчанию без ID. '
-         'full=true добавляет данные для сборки в bsl-trans-form. Нужен Form.xml '
-         'из выгрузки или из confdb extract --full-forms. '
-         'limit и offset в строках, по умолчанию 100, максимум 200. '
-         'Для исходного кода обработчиков используйте module_outline и get_method.',
+         "Постраничный макет формы на BSL. full=true добавляет данные для сборки в "
+         "bsl-trans-form и требует Form.xml. elem.json даёт частичный макет. Тела "
+         "обработчиков — get_method.",
          _schema({'path': _STR, 'limit': _LIMIT, 'offset': _OFFSET, 'full': _BOOL,
                   'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.form_bsl),
     Tool('find_mxl',
-         'Найти табличные макеты 1С по владельцу или пути макета path, точным именам '
-         'parameter и area и фразе text. Параметр должен входить в указанную область.',
+         "Найти макеты по пути объекта или макета, параметру, области и тексту. parameter "
+         "должен входить в area, если заданы оба.",
          _schema({'path': _STR, 'parameter': _STR, 'area': _STR, 'text': _STR,
                   'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP}),
          McpServer.find_mxl),
     Tool('mxl_of',
-         'Показать параметры и их области, границы областей или текст ячеек '
-         '(до 500 символов на запись) по пути макета из find_mxl.',
+         "Прочитать параметры, области или текст ячеек макета по пути из find_mxl.",
          _schema({'path': _STR, 'section': {'type': 'string', 'enum': ['parameters', 'areas', 'text']},
                   'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.mxl_of),
     Tool('skd_search',
-         'Найти схемы СКД в исходной выгрузке по тексту и признакам features через запятую '
-         '(chart, table, period, conditionalAppearance). Без выгрузки доступны только запросы.',
+         "Найти схемы СКД по тексту и features: chart, table, period, conditionalAppearance. "
+         "При частичном извлечении доступны запросы.",
          _schema({'text': _STR, 'features': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'db': _DB, 'group': _GROUP}), McpServer.skd_search),
     Tool('skd_read',
-         'Прочитать схему по path из skd_search. Разделы summary, parameters, fields, query, '
-         'settings, variants, extras, totals, links, calculated, templates или BSL brief/custom/full. '
-         'partial=true означает данные, выведенные только из запроса.',
-         _schema({'path': _STR, 'section': _STR, 'name': _STR, 'dataset': _STR,
+         "Читать раздел СКД по пути из skd_search. При partial=true доступны "
+         "summary, query, fields, parameters. brief/custom/full возвращают BSL.",
+         _schema({'path': _STR, 'section': {'type': 'string', 'enum': [
+                     'summary', 'parameters', 'datasets', 'fields', 'query', 'calculated',
+                     'totals', 'links', 'variants', 'settings', 'extras', 'templates',
+                     'brief', 'custom', 'full']},
+                  'name': _STR, 'dataset': _STR,
                   'variant': _STR, 'find': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'db': _DB, 'group': _GROUP}, ('path',)), McpServer.skd_read),
     Tool('skd_of',
-         'All SKD (report) queries of an object — the best examples of how '
-         'THIS configuration queries its own tables.',
+         "Полные тексты запросов СКД объекта. Для поиска фрагментов используйте find_skd.",
          _schema({'path': _STR, 'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.skd_of),
     Tool('find_skd',
-         'Search across all SKD query texts (e.g. a table name like '
-         "'РегистрНакопления.Запасы'). Returns snippets around the match.",
+         "Найти фрагменты запросов СКД по подстроке, например по имени таблицы.",
          _schema({'mask': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'db': _DB, 'group': _GROUP}, ('mask',)),
          McpServer.find_skd),
     Tool('xdto_of',
-         'Contents of an XDTO package: target namespace, imported namespaces, '
-         'object types with their properties (type, obligatory, list, '
-         'attribute/element form) and nested anonymous types. This is the '
-         'contract of web/HTTP services and of message-based exchange. '
-         'Optional type= shows a single type.',
+         "Прочитать типы и свойства пакета XDTO, пространства имён и импорты. type выбирает "
+         "конкретный тип.",
          _schema({'path': _STR, 'type': _STR, 'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.xdto_of),
     Tool('find_xdto',
-         'Search type and property NAMES inside every XDTO package of the base '
-         '(e.g. the field of a message an exchange contract defines). Each hit '
-         'names its package and type. Hits are one list — matching types '
-         'first, then matching properties — paged by limit/offset; the answer '
-         'names both counts.',
+         "Найти типы и свойства XDTO по имени. Единый список, сначала типы.",
          _schema({'mask': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'db': _DB, 'group': _GROUP}, ('mask',)),
          McpServer.find_xdto),
     Tool('check_query',
-         'Validate a 1C query: syntax (Russian keywords) + existence of '
-         'tables/fields/reference chains against this configuration. ALWAYS '
-         'run it on a query you wrote before using it. Status OK = fully '
-         'verified; PARTIAL = syntax and known tables/fields are correct but '
-         'some parameter-table fields could NOT be verified (their schema is '
-         'unknown — the answer lists them); errors are listed explicitly. '
-         'tables = schemas of external tables to verify TOO: '
-         '{"ИмяТаблицы": {"Колонка": "Тип", ...}} (or a list of columns) — '
-         'covers parameter tables (&Сотрудники, &Периоды) and temp tables '
-         'created in another method; column types like СправочникСсылка.Х '
-         'enable reference-chain checks. VALUE TABLE RULE: a value table '
-         'passed as a query parameter (&ТЗ) may ONLY be used as the single '
-         'source of a placing statement (ВЫБРАТЬ … ПОМЕСТИТЬ <ВТ> ИЗ &ТЗ); '
-         'selecting from it directly or joining it is forbidden by the '
-         'platform and reported as an error — join the temp table instead. '
-         'With tables schema given, ВЫБРАТЬ * ПОМЕСТИТЬ inherits its columns.',
+         "Проверить синтаксис запроса 1С, таблицы и поля. PARTIAL перечисляет непроверенные "
+         "поля внешних таблиц. tables задаёт их схемы. Таблицу-значение &ТЗ сначала выгрузите "
+         "во временную таблицу через ПОМЕСТИТЬ.",
          _schema({'text': _STR,
                   'tables': {'type': 'object',
                              'description': 'External table schemas: '
@@ -5910,123 +5754,52 @@ TOOLS = [
                   'db': _DB, 'group': _GROUP}, ('text',)),
          McpServer.check_query),
     Tool('check_syntax',
-         'Check a 1C/BSL module with the built-in parser (no platform, no '
-         'Java). THREE distinct sources — pick the right one: '
-         '(1) text=<code> checks the code you pass (your current snippet or '
-         'module); (2) file_path=<local .bsl/.txt> checks your CURRENT working '
-         'file on disk — readable only from directories listed in '
-         'syntax_check_dirs of ~/.confdb/config.json (the error tells how to '
-         'add them); (3) path (+code_name, default "obj") checks the module '
-         'SNAPSHOT stored in the knowledge base — the configuration AS '
-         'EXTRACTED, NOT your working file (a freshly edited file is not in the '
-         'base until re-extracted). text and file_path need NO knowledge base '
-         'and work regardless of its schema revision; path reads the base. '
-         'The answer starts with source identification: '
-         'label, line count and SHA-256 of the exact text checked. By default '
-         'checks SYNTAX only (grammar): '
-         'diagnostics as line:col [Code] message (ParseError, '
-         'InvalidCharacterInFile, preprocessor #Если/#Область balance, '
-         'unclosed strings/brackets); empty = correct. Add semantic=True for '
-         'SEMANTIC checks resolved against this configuration: calls to '
-         'missing or non-export methods of common modules, argument counts '
-         'for uniquely resolved local and common-module calls, references to '
-         'nonexistent metadata objects (Справочники.Х and friends), queries '
-         'embedded in the module (syntax + tables/fields vs the DB), '
-         'client-code calls to server common modules, unused local variables, '
-         'break/continue outside a loop, deprecated/insecure global calls '
-         '(Вычислить/Выполнить, modal windows, file system, internet). '
-         'Semantic notes come as a separate ERROR/WARNING/INFO section plus '
-         'an explicit boundary report (what was checked, what stayed '
-         'dynamic); names that resolve to nothing known (platform API, form '
-         'attributes) are never flagged — that boundary is stated, not '
-         'guessed.',
+         "Проверить BSL. Укажите один источник: text, file_path или path. text и file_path "
+         "проверяются без базы. semantic=true требует базу и добавляет разрешение имён, "
+         "аргументов и запросов с границами проверки.",
          _schema({'path': {'type': 'string',
-                           'description': 'Object path in the knowledge base; '
-                                          'checks the module snapshot AS '
-                                          'EXTRACTED (not your working file). '
-                                          'With code_name (default obj).'},
+                           'description': 'Снимок модуля в базе. code_name по умолчанию obj.'},
                   'code_name': _STR,
-                  'text': {'type': 'string',
-                           'description': 'BSL code to check directly (your '
-                                          'current snippet/module); no '
-                                          'knowledge base needed.'},
+                  'text': _STR,
                   'file_path': {'type': 'string',
-                                'description': 'Local .bsl/.txt file (your '
-                                               'current working file). Readable '
-                                               'only from directories listed in '
-                                               'syntax_check_dirs of '
-                                               '~/.confdb/config.json; the error '
-                                               'explains how to add them. No '
-                                               'knowledge base needed.'},
+                                'description': 'Рабочий .bsl/.txt из syntax_check_dirs в конфиге MCP.'},
                   'semantic': _BOOL,
                   'db': _DB, 'group': _GROUP}),
          McpServer.check_syntax),
     Tool('syntax_search',
-         'Fuzzy search in the PLATFORM SYNTAX HELPER — the built-in 1C '
-         'documentation (a separate database, NOT a configuration base; '
-         'attached with --syntax-db — db_list reports whether it is): '
-         'global-context methods, types and their '
-         'members, system-table fields. RU and EN names, word parts and '
-         'typos all work (FTS5 + substring + Levenshtein). EXACT name matches '
-         "rank first; a 'Type Method' query (e.g. 'ТабличныйДокумент "
-         "Прочитать') resolves to that method of that type. Each hit: id, "
-         'kind, name, and its parent (same member names in different types '
-         'are told apart by it). Take the id to syntax_card.',
+         "Найти тему синтакс-помощника по русскому или английскому имени. Возвращает id для "
+         "syntax_card.",
          _schema({'query': _STR, 'limit': _LIMIT}, ('query',)),
          McpServer.syntax_search),
     Tool('syntax_card',
-         'Full documentation card of ONE syntax-helper topic by id: '
-         'breadcrumb, kind, since-version, availability per platform '
-         '(server / thick / thin / web client, mobile…), syntax, RU/EN '
-         'signatures, return value, parameters with types, description, '
-         'example, cross-links. This is platform-level knowledge — does a '
-         'global method exist, what exactly it takes, where it may run — '
-         'check it BEFORE writing code that uses a stdlib method. Ids marked '
-         '(id=N) inside texts and links are syntax_card targets.',
+         "Карточка платформы по id: сигнатуры, параметры, доступность, пример и ссылки.",
          _schema({'id': _INT}, ('id',)),
          McpServer.syntax_card),
     Tool('syntax_children',
-         'Navigate the syntax-helper tree: children of a topic (id omitted = '
-         'the two roots «Объекты»/«Таблицы»). Kinds: type, method, property, '
-         'ctor, event, field…; "+" marks topics that have descendants.',
+         "Темы внутри раздела синтакс-помощника. Без id — корневые разделы.",
          _schema({'id': _INT}),
          McpServer.syntax_children),
+    Tool('db_schema',
+         'Список таблиц для SQL. tables — имена через запятую, до 8. '
+         'Для них показывает столбцы, типы и внешние ключи.',
+         _schema({'tables': _STR, 'db': _DB}),
+         McpServer.db_schema),
     Tool('sql',
-         'Read-only SELECT escape hatch for anything not covered by the '
-         'dedicated tools. Non-SELECT is rejected; LIMIT 200 enforced.',
+         "Произвольный SELECT по базе знаний, до 200 строк. Имена таблиц и столбцов даёт "
+         "db_schema.",
          _schema({'query': _STR, 'db': _DB, 'group': _GROUP}, ('query',)),
          McpServer.sql),
     Tool('compare_object',
-         'Compare ONE metadata object between two open knowledge bases in a '
-         'single call: presence, attributes and their types, tabular sections, '
-         'register dimensions/resources, forms and commands, modules, methods '
-         '(signature, directives, body), SKD queries, and extracted form '
-         'attributes, commands, parameters and event handlers. Use it for a standard vs '
-         'a customized configuration, or for the same object in two releases. '
-         'db_left/db_right are aliases from db_list (NOT the db parameter); '
-         'path_right is needed only when the object is named differently in '
-         'the right base. Differences are STRUCTURED items with stable ids '
-         '(section:key), paged by limit/offset: the footer names the total, '
-         'the shown range and the next offset, so the full list is always '
-         'readable. format="json" returns the same items with completeness '
-         'counters in the standard envelope. expect={alias: source SHA-256 or '
-         'prefix} pins the source files during drill-down.',
+         "Сравнить поля, формы, код и СКД одного объекта в двух базах. path_right задаёт "
+         "другой путь. Различия имеют стабильные ID и страницы.",
          _schema({'path': _STR, 'db_left': _STR, 'db_right': _STR,
                   'path_right': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'format': _FORMAT, 'expect': {'type': 'object'}},
                  ('path', 'db_left', 'db_right')),
          McpServer.compare_object),
     Tool('method_diff',
-         'Точное сравнение ОДНОГО МЕТОДА в двух базах: объявление (параметры и '
-         'значения по умолчанию, Знач, Экспорт, директивы), исполняемый текст '
-         '(unified diff с номерами строк модуля и контекстом обеих сторон), '
-         'комментарии и форматирование — ОТДЕЛЬНЫЕ разделы. Комментарии и '
-         'пробелы вне строковых литералов изменением не считаются; литералы и '
-         'препроцессор сохраняются. Добавление только Экспорт не считается '
-         'изменением исполняемого тела. Используйте после compare_object для '
-         'детального анализа изменённого метода. Для переименованных или '
-         'перемещённых методов задайте path_right, code_name_right или name_right. '
-         'expect={алиас: SHA-256} закрепляет исходники.',
+         "Сравнить объявление, BSL и комментарии метода. path_right, code_name_right и "
+         "name_right указывают другую цель справа.",
          _schema({'path': _STR, 'code_name': _STR, 'name': _STR,
                   'db_left': _STR, 'db_right': _STR, 'context': _INT,
                   'path_right': _STR, 'code_name_right': _STR, 'name_right': _STR,
@@ -6034,112 +5807,66 @@ TOOLS = [
                  ('path', 'code_name', 'name', 'db_left', 'db_right')),
          McpServer.method_diff),
     Tool('config_diff',
-         'Сравнение двух конфигураций. mode=summary (по умолчанию) показывает '
-         'общие счётчики и разницу в числе модулей у объектов. mode=detailed '
-         'выводит добавленные, удалённые и изменённые объекты, разделы с '
-         'различиями и смену пути по уникальному UUID в одной конфигурации. '
-         'Детали доступны через compare_object и method_diff. limit/offset '
-         'листают отчёт. format=json возвращает обе базы, список и следующий '
-         'offset. expect={алиас: SHA-256 или префикс} закрепляет исходники.',
+         "Сравнить релизы. mode=summary — счётчики и разница числа модулей. detailed — "
+         "изменения объектов по разделам и смена путей по уникальному UUID.",
          _schema({'db_left': _STR, 'db_right': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'mode': {'type': 'string', 'enum': ['summary', 'detailed']},
                   'format': _FORMAT, 'expect': {'type': 'object'}},
                  ('db_left', 'db_right')),
          McpServer.config_diff),
     Tool('extension_diff',
-         'What an EXTENSION does relative to the main configuration, in one '
-         'call: new objects (marked with the extension name prefix), borrowed '
-         'objects, the attributes the extension adds, and external '
-         'dependencies (references to objects living outside the extension). '
-         'Extension methods come as an INTERCEPT MATRIX: method → directive '
-         '(&Вместо replaces the target, &После/&Перед insert code around it, '
-         '&ИзменениеИКонтроль changes it under control) → target method in '
-         'the main configuration; own methods and missing targets are '
-         'reported separately. Pass base_db_new (a second release of the '
-         'main configuration) to see target availability per object/module/method, '
-         'changes to signatures and borrowed objects, collisions with new '
-         'base objects, and extension code locations calling changed targets. '
-         'Use expect={alias: SHA-256 or prefix} to pin the input files.',
+         "Сопоставить расширение с базовой конфигурацией. base_db_new добавляет проверку "
+         "целей перехватов, сигнатур, заимствований и прямых зависимостей между релизами.",
          _schema({'extension_db': _STR, 'base_db': _STR,
                   'base_db_new': _STR, 'limit': _LIMIT, 'expect': {'type': 'object'}},
                  ('extension_db', 'base_db')),
          McpServer.extension_diff),
     Tool('configuration_info',
-         'Passport of the knowledge base itself: WHAT KIND of file it was built '
-         'from (.cf configuration / .cfe extension / .epf external data '
-         'processor / .erf external report), its name and synonym, its VERSION, '
-         'compatibility mode (режим совместимости — external reports and data '
-         'processors have none, an extension inherits it from the main '
-         'configuration), extension name prefix, source file and the date the '
-         'base was built, the SHA-256 of the source file (the same digest in '
-         'two bases means they were built from the very same file, so no '
-         're-extraction is needed), object/module/method counts. Call it first when you '
-         'need to know WHICH configuration and which release you are looking '
-         'at (e.g. before porting code between configurations).',
+         "Паспорт базы: конфигурация, релиз, совместимость, исходник, SHA-256, ревизия схемы "
+         "и полнота извлечения.",
          _schema({'db': _DB, 'group': _GROUP}),
          McpServer.configuration_info),
     Tool('db_list',
-         'List the knowledge bases open on this server: alias, file path, '
-         'object/module/method counts, and one line per base with the kind of '
-         'the source file (.cf/.cfe/.epf/.erf), its version and compatibility '
-         'mode, plus the configuration group(s) each base belongs to; * marks '
-         'the ACTIVE base that the other tools query by default. Several '
-         'groups can be open at once — group_list shows the division. The '
-         'last line reports the PLATFORM SYNTAX HELPER status: attached '
-         '(platform version, topic count) or not (and how to attach it) — '
-         'check it before the first syntax_* call.',
+         "Открытые базы, алиасы, группы и релизы. * помечает активную базу. Показывает статус "
+         "синтакс-помощника.",
          _schema({}),
          McpServer.db_list),
     Tool('db_open',
-         'Open one more knowledge base file while the server is running '
-         '(e.g. an extension or a data processor extracted next to the main '
-         'configuration) and make it active. path = path to the .db/.sqlite '
-         'file given by the user; alias = optional short name (default: the '
-         'file name without extension).',
+         "Открыть файл SQLite по пути пользователя и сделать активной базой. alias по "
+         "умолчанию берётся из имени файла.",
          _schema({'path': _STR, 'alias': _STR}, ('path',)),
          McpServer.db_open),
     Tool('db_use',
-         'Switch the ACTIVE knowledge base — the one all other tools query '
-         'when the db parameter is omitted.',
+         "Сделать базу с указанным alias активной.",
          _schema({'alias': _STR}, ('alias',)),
          McpServer.db_use),
     Tool('db_close',
-         'Close a knowledge base. alias omitted = the active one. The other '
-         'open bases keep working.',
+         "Закрыть одну базу. Без alias — активную.",
          _schema({'alias': _STR}),
          McpServer.db_close),
     # -- инструменты групп ---------------------------------------------------
     Tool('group_create',
-         'Create a new configuration group. A group bundles related databases '
-         '(main configuration + extensions + data processors) as a single unit. '
-         'Use groups to compare different configurations or their versions.',
+         "Создать пустую группу баз.",
          _schema({'name': _STR}, ('name',)),
          McpServer.group_create),
     Tool('group_add_db',
-         'Add an open database to a group. The database must be opened first '
-         'via db_open. A database can belong to multiple groups.',
+         "Добавить открытую базу в группу.",
          _schema({'group': _STR, 'db': _STR}, ('group', 'db')),
          McpServer.group_add_db),
     Tool('group_remove_db',
-         'Remove a database from a group. The database itself is NOT closed.',
+         "Исключить базу из группы. База остаётся открытой.",
          _schema({'group': _STR, 'db': _STR}, ('group', 'db')),
          McpServer.group_remove_db),
     Tool('group_list',
-         'List all configuration groups with their databases — several groups '
-         'can be open at the same time. * marks the ACTIVE group. Pass '
-         'group=<name> to a data tool to query ONE group separately, or '
-         "group='*' for every group at once; with no group parameter only the "
-         'active BASE is queried, not the whole group.',
+         "Перечислить группы и их базы. * помечает активную группу.",
          _schema({}),
          McpServer.group_list),
     Tool('group_use',
-         'Switch the ACTIVE configuration group: its first base becomes the '
-         'active base, so tools called without group query that group. To '
-         'query a group WITHOUT switching, pass group=<name> to the tool.',
+         "Сделать группу и её первую базу активными.",
          _schema({'group': _STR}, ('group',)),
          McpServer.group_use),
     Tool('group_close',
-         'Delete a configuration group. Databases in the group are NOT closed.',
+         "Удалить группу. Её базы остаются открытыми.",
          _schema({'group': _STR}, ('group',)),
          McpServer.group_close),
 ]
