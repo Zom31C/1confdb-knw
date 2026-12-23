@@ -89,19 +89,26 @@ RLS_TMPL_NAME = 'ДляСправочника(Справочник)'
 RLS_TMPL_TEXT = '// шаблон RLS'
 
 # СКД-запрос: в cf это XML внутри бинарного макета (8-байтовый заголовок +
-# текст, см. test_writer.test_extract_skd_queries), в dump — текстовый
-# Ext\\Template.xml; извлекающий регулярен один и тот же, текст запроса совпадает
+# обёртка <SchemaFile> с <dataCompositionSchema> строчной), в dump — текстовый
+# Ext\\Template.xml с корневым <DataCompositionSchema>. Текст запроса совпадает;
+# полный XML (skd_schema, ревизия 18) форматозависим — паритет сравнивает покрытие
 SKD_XML_CF = (
-    '<?xml version="1.0"?>'
-    '<DataCompositionSchema '
-    'xmlns="http://v8.1c.ru/2008/10/data-composition-schema">'
-    '<dataSets><dataSet><query>' + SKD_QUERY + '</query></dataSet></dataSets>'
-    '</DataCompositionSchema>')
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<SchemaFile xmlns="" xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+    'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+    '<dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">'
+    '<dataSource><name>Источник</name></dataSource>'
+    '<dataSet xsi:type="DataSetQuery"><query>' + SKD_QUERY + '</query></dataSet>'
+    '</dataCompositionSchema>'
+    '<dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"/>'
+    '</SchemaFile>')
 SKD_BIN = b'\x00\x00\x00\x00\x01\x00\x00\x00' + SKD_XML_CF.encode('utf-8')
 SKD_XML_DUMP = (
     '<?xml version="1.0" encoding="UTF-8"?>\n'
     '<DataCompositionSchema '
-    'xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">\n'
+    'xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" '
+    'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+    'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
     '\t<dataSource><name>Источник</name></dataSource>\n'
     '\t<dataSet xsi:type="DataSetQuery">\n'
     '\t\t<query>' + SKD_QUERY + '</query>\n'
@@ -716,6 +723,12 @@ QUERIES = {
         SELECT o.path, s.ord, s.query
         FROM skd_query s JOIN meta_object o ON o.id = s.object_id
         ORDER BY o.path, s.ord""",
+    # полный XML схемы форматозависим (cf SchemaFile→канонический тег против
+    # dump как есть) — сравнивается покрытие объектов, а не байты xml/sha256
+    'skd_schema': """
+        SELECT o.path
+        FROM skd_schema s JOIN meta_object o ON o.id = s.object_id
+        ORDER BY o.path""",
     'role_right': """
         SELECT ro.path, rr.target_uuid, COALESCE(t2.path, ''),
                COALESCE(ta.name, ''), COALESCE(tt.name, ''),
@@ -795,6 +808,8 @@ def test_fixtures_produce_expected_content(bases):
         assert conn.execute(
             'SELECT COUNT(*) FROM skd_query').fetchone()[0] == 1
         assert conn.execute(
+            'SELECT COUNT(*) FROM skd_schema').fetchone()[0] == 1
+        assert conn.execute(
             'SELECT COUNT(*) FROM predefined').fetchone()[0] == 2
         assert conn.execute(
             'SELECT COUNT(*) FROM http_method').fetchone()[0] == 2
@@ -829,3 +844,24 @@ def test_root_uuid_is_metadata_uuid(bases):
         assert row is not None
         assert row[0] == conn.execute(
             "SELECT id FROM meta_object WHERE path=''").fetchone()[0]
+
+
+def test_skd_tools_read_from_db_without_folder(bases):
+    """Полные схемы СКД (ревизия 18) читаются из базы через skd_tools без папки
+    выгрузки: и cf-база (SchemaFile→канонический XML), и dump-база."""
+    pytest.importorskip('skd_builder')
+    from confdb import skd_tools
+    c1, c2 = bases
+    for conn in (c1, c2):
+        found = skd_tools.search(conn, text='', features='', limit=20, offset=0)
+        assert found['total'] == 1
+        path = found['items'][0]['path']
+        summ = skd_tools.read(conn, path, section='summary')
+        assert summ['counts']['datasets'] >= 1
+        # поиск по признаку query (в схеме есть запрос)
+        by_feat = skd_tools.search(conn, text='', features='query', limit=20, offset=0)
+        assert by_feat['total'] == 1
+        # частичный режим query:<id> по-прежнему работает
+        qid = conn.execute('SELECT id FROM skd_query LIMIT 1').fetchone()[0]
+        part = skd_tools.read(conn, f'query:{qid}', section='summary')
+        assert part['partial'] is True

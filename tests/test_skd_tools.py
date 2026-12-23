@@ -1,4 +1,8 @@
-"""Чтение полной схемы и частичное представление запросов без обращения к платформе."""
+"""Чтение схем СКД из базы (skd_schema, ревизия 18) и частичный режим запросов.
+
+Полный XML схемы хранится в базе при извлечении, поэтому папка выгрузки не
+нужна. Частичный режим query:<id> описывает только текст запроса из skd_query.
+"""
 
 import sqlite3
 
@@ -7,37 +11,47 @@ import pytest
 from confdb import skd_tools
 
 
-def connection(folder):
+def connection():
     conn = sqlite3.connect(':memory:')
-    conn.executescript('CREATE TABLE source(file); CREATE TABLE dump_file(path);'
-                       'CREATE TABLE meta_object(id, path); CREATE TABLE skd_query(id, object_id, ord, query);'
-                       'INSERT INTO meta_object VALUES(1, "Report/Тест");'
-                       'INSERT INTO skd_query VALUES(2, 1, 0, "ВЫБРАТЬ &Код КАК Код");')
-    conn.execute('INSERT INTO source VALUES(?)', (str(folder),))
+    conn.executescript(
+        'CREATE TABLE source(file);'
+        'CREATE TABLE meta_object(id, path);'
+        'CREATE TABLE skd_query(id, object_id, ord, query);'
+        'CREATE TABLE skd_schema(id, object_id, xml, sha256);'
+        'INSERT INTO meta_object VALUES(1, "Report/Тест");'
+        'INSERT INTO skd_query VALUES(2, 1, 0, "ВЫБРАТЬ &Код КАК Код");')
+    conn.execute('INSERT INTO source VALUES(?)', ('t.cf',))
     return conn
 
 
-def test_skd_query_only(tmp_path):
-    conn = connection(tmp_path)
-    assert skd_tools.search(conn)['items'][0]['path'] == 'query:2'
+def test_skd_query_partial_mode():
+    """query:<id> — частичное описание только из текста запроса (без схемы)."""
     pytest.importorskip('skd_builder')
+    conn = connection()
     assert skd_tools.read(conn, 'query:2')['parameters'] == ['Код']
+    assert skd_tools.read(conn, 'query:2')['partial'] is True
     with pytest.raises(ValueError):
         skd_tools.read(conn, 'query:2', 'settings')
 
 
-def test_skd_xml(tmp_path):
+def test_skd_schema_search_and_read_from_db():
+    """Полная схема ищется и читается из базы без папки выгрузки."""
     skd = pytest.importorskip('skd_builder')
-    conn = connection(tmp_path)
-    (tmp_path / 'ConfigDumpInfo.xml').write_text(
-        '<Metadata name="Report.Тест.Template.Основная.Template"/>', encoding='utf-8')
-    path = 'Reports/Тест/Templates/Основная/Ext/Template.xml'
-    file = tmp_path / path
-    file.parent.mkdir(parents=True)
-    file.write_bytes(skd.build({'query': 'ВЫБРАТЬ &Дата КАК Период'}))
-    (file.parents[1].with_suffix('.xml')).write_text('<TemplateType>DataCompositionSchema</TemplateType>')
-    conn.execute('INSERT INTO dump_file VALUES(?)', (path,))
-    assert skd_tools.search(conn, 'Тест')['items'][0]['path'] == path
-    assert skd_tools.read(conn, path)['parameters'] == ['Дата']
+    conn = connection()
+    xml = skd.build({'query': 'ВЫБРАТЬ &Дата КАК Период'}).decode('utf-8')
+    conn.execute('INSERT INTO skd_schema VALUES(1, 1, ?, "sha")', (xml,))
+    found = skd_tools.search(conn, 'Тест')
+    assert found['total'] == 1
+    assert found['items'][0]['path'] == 'Report/Тест'
+    assert skd_tools.read(conn, 'Report/Тест')['parameters'] == ['Дата']
+    # признак query присутствует в схеме
+    assert skd_tools.search(conn, '', 'query')['total'] == 1
+    # неизвестный путь — внятная ошибка, а не обращение к файлу
     with pytest.raises(ValueError):
-        skd_tools.read(conn, '../other.xml')
+        skd_tools.read(conn, 'Report/Нет')
+
+
+def test_skd_search_empty_without_schemas():
+    """Без схем в базе поиск пуст (частичный режим — только явный query:<id>)."""
+    conn = connection()
+    assert skd_tools.search(conn)['total'] == 0

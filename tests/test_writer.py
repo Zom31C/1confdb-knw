@@ -3,6 +3,8 @@ import json
 import os
 import sqlite3
 
+import pytest
+
 from confdb.db.writer import (SCHEMA_VERSION, VT_FIELDS_KEY, tabular_field_counts,
                               write_db)
 from confdb.header_props import (AR_DIMENSIONS, AR_RESOURCES, IR_ATTRIBUTES,
@@ -791,6 +793,48 @@ def test_extract_skd_queries(tmp_path):
     (tmp_path / 'Template.bin').write_bytes(raw)
     assert _extract_skd_queries(str(tmp_path / 'Template.bin')) == ['ВЫБРАТЬ 1 КАК А']
     assert _extract_skd_queries(str(tmp_path / 'нет.bin')) is None
+
+
+def test_extract_skd_schema_cf_and_dump():
+    """Полный XML схемы (ревизия 18): cf-обёртка SchemaFile → канонический тег,
+    dump-корень DataCompositionSchema — как есть; не-СКД → None."""
+    from confdb.db.writer import _extract_skd_schema
+    cf = ('<?xml version="1.0"?>'
+          '<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+          '<dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">'
+          '<dataSet xsi:type="DataSetQuery"><query>ВЫБРАТЬ 1</query></dataSet>'
+          '</dataCompositionSchema>'
+          '<dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"/>'
+          '</SchemaFile>')
+    xml = _extract_skd_schema(b'\x00' * 8 + cf.encode('utf-8'))
+    assert xml.startswith('<DataCompositionSchema')
+    assert 'SchemaFile' not in xml
+    assert '<query>ВЫБРАТЬ 1</query>' in xml
+    assert 'xmlns:xsi=' in xml          # декларации пространств имён добавлены
+    dump = ('<?xml version="1.0"?>'
+            '<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">'
+            '<dataSet><query>ВЫБРАТЬ 2</query></dataSet></DataCompositionSchema>')
+    xml2 = _extract_skd_schema(dump.encode('utf-8'))
+    assert '<DataCompositionSchema' in xml2 and '<query>ВЫБРАТЬ 2</query>' in xml2
+    assert _extract_skd_schema(b'<package></package>') is None
+    assert _extract_skd_schema('мусор'.encode('utf-8')) is None
+
+
+def test_extract_skd_schema_loadable_by_builder():
+    """Извлечённая cf-схема загружается skd-1c-builder (если установлен)."""
+    pytest.importorskip('skd_builder')
+    from confdb.db.writer import _extract_skd_schema
+    cf = ('<?xml version="1.0"?>'
+          '<SchemaFile xmlns="" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+          '<dataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema">'
+          '<dataSource><name>ИсточникДанных1</name><dataSourceType>Local</dataSourceType></dataSource>'
+          '<dataSet xsi:type="DataSetQuery"><name>НаборДанных1</name>'
+          '<query>ВЫБРАТЬ 1 КАК А</query></dataSet>'
+          '</dataCompositionSchema></SchemaFile>')
+    xml = _extract_skd_schema(b'\x00' * 8 + cf.encode('utf-8'))
+    import skd_builder
+    doc = skd_builder.Schema(xml.encode('utf-8'))
+    assert doc.inspect('summary')['counts']['datasets'] == 1
 
 
 def test_scan_tree_matches_os_walk(tmp_path):

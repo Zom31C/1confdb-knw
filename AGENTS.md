@@ -38,7 +38,7 @@ file and NOTICE.md — the only documentation shipped to `dist\`.
   3.10, so green tests do NOT prove 3.9 compatibility — check new syntax by eye.
 - Windows-oriented: `.bat` wrappers in repo root, venv in `.venv`. Comments, docstrings and
   user-facing text are in **Russian**.
-- Package version is `<major>.<schema revision>.<tool patch>` — now **1.17.3** (schema rev 17).
+- Package version is `<major>.<schema revision>.<tool patch>` — now **1.18.0** (schema rev 18).
   User rule (2026-11-08): the SECOND digit follows the DB schema revision
   (`writer.SCHEMA_VERSION` = `PRAGMA user_version` of built bases) and resets the last digit
   to 0; the LAST digit increments on tool improvements/fixes (MCP/CLI). Guards:
@@ -152,6 +152,10 @@ One line each; detail in docs/details.md «Состав» and on the page named 
   also home of the SHARED `TargetResolver` (cf resolves brace targets by uuid via
   `resolve_uuid`, dump resolves `Rights.xml` dotted names via `resolve`; one convention —
   `target_object_id` of an attribute/tabular/subobject right is the OWNER object).
+- `skd_tools.py` — read СКД schemas from the DB (`skd_schema`, schema rev 18) via the optional
+  `skd-1c-builder` package: MCP `skd_search`/`skd_read`, no dump folder needed. The full
+  `DataCompositionSchema` XML is stored at extraction (cf `SchemaFile` wrapper is converted to
+  the canonical root); `query:<id>` is a partial mode over `skd_query`. Page `skd-builder`.
 - `db/writer.py` — SQLite schema and writer: batched inserts, parallel BSL parsing, rights
   resolved via `rights.TargetResolver` (page `db-schema`). `INSERT_SQL` is the shared row-write
   layer: every common table's column list lives there ONCE, both `write_db` (cf) and
@@ -211,7 +215,7 @@ Tables: `source`, `file`, `meta_object` / `meta_attribute` / `meta_tabular`,
 `attribute_ref`, `module` / `method`, `enum_value`, `form_attribute` / `form_command` /
 `form_event` / `form_parameter`, `object_property`, `http_method` / `webservice_operation`,
 `predefined` / `predefined_subconto`,
-`common_target`, `subsystem_content`, `skd_query`, `role_right` / `role_rls_template` /
+`common_target`, `subsystem_content`, `skd_query`, `skd_schema`, `role_right` / `role_rls_template` /
 `role_rights_state`, `xdto_import` / `xdto_type` / `xdto_property`. Role rights are
 **sparse**: no row means "the right is not set", never "denied". `meta_attribute.uuid` and
 `meta_tabular.uuid` carry the sub-object ids that rights point at. Column lists, every

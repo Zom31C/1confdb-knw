@@ -4467,6 +4467,7 @@ class McpServer:
     def skd_read(self, path, section='summary', name=None, dataset=None, variant=None,
                  find=None, limit=25, offset=0, db=None):
         from . import skd_tools
+        path = self.resolve_path(path, db)
         limit, offset = page_limit(limit), page_offset(offset)
         try:
             data = skd_tools.read(
@@ -5709,13 +5710,17 @@ TOOLS = [
                   'limit': _LIMIT, 'offset': _OFFSET, 'db': _DB, 'group': _GROUP}, ('path',)),
          McpServer.mxl_of),
     Tool('skd_search',
-         "Найти схемы СКД по тексту и features: chart, table, period, conditionalAppearance. "
-         "При частичном извлечении доступны запросы.",
+         "Найти схемы СКД по тексту и признакам features через запятую: chart, table, "
+         "period, conditionalAppearance, hierarchy, query, parameters, links, calculated, "
+         "filter, object, union, templates, userSettings. Полные схемы хранятся в базе "
+         "(ревизия 18) — папка выгрузки не нужна.",
          _schema({'text': _STR, 'features': _STR, 'limit': _LIMIT, 'offset': _OFFSET,
                   'db': _DB, 'group': _GROUP}), McpServer.skd_search),
     Tool('skd_read',
-         "Читать раздел СКД по пути из skd_search. При partial=true доступны "
-         "summary, query, fields, parameters. brief/custom/full возвращают BSL.",
+         "Читать раздел СКД по пути из skd_search (полная схема из базы). Разделы summary, "
+         "parameters, datasets, fields, query, calculated, totals, links, variants, settings, "
+         "extras, templates; brief/custom/full возвращают BSL. Путь query:<id> — частичный "
+         "режим по тексту запроса (partial=true: summary, query, fields, parameters).",
          _schema({'path': _STR, 'section': {'type': 'string', 'enum': [
                      'summary', 'parameters', 'datasets', 'fields', 'query', 'calculated',
                      'totals', 'links', 'variants', 'settings', 'extras', 'templates',

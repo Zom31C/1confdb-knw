@@ -443,6 +443,12 @@ class Builder:
                     W.INSERT_SQL['skd_query'],
                     [(obj_id, i, q) for i, q in enumerate(queries)])
                 self.stats['skd'] += len(queries)
+            # полный XML схемы СКД (ревизия 18) — из базы без папки выгрузки
+            for tmpl in (tmpl_xml, tmpl_bin):
+                if os.path.isfile(tmpl):
+                    with open(tmpl, 'rb') as f:
+                        if W._insert_skd_schema(conn, obj_id, f.read(), self.stats):
+                            break
         # XDTO: Package.bin
         if obj['type'] == 'XDTOPackage':
             package_bin = os.path.join(ext, 'Package.bin')

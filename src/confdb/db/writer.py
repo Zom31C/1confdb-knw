@@ -64,7 +64,9 @@ ROOT_TYPES = ('Configuration', 'ConfigurationExtension', 'ExternalDataProcessor'
 # состояние гранул есть только у баз, собранных/обновлённых ревизией 15+.
 # 16 — source.skipped_objects: число пропусков при декодировании с --skip-errors.
 # 17 — табличные макеты MXL JSON v2, ресурсы, области, параметры и поиск.
-SCHEMA_VERSION = 17
+# 18 — skd_schema: полный XML схем компоновки данных (DataCompositionSchema),
+# чтобы полные схемы читались из базы без папки выгрузки (skd_tools/skd-1c-builder).
+SCHEMA_VERSION = 18
 
 _UPDATE_INDEXES = (
     'CREATE INDEX IF NOT EXISTS ix_role_right_tabular ON role_right(target_tabular_id)',
@@ -1286,6 +1288,12 @@ CREATE TABLE skd_query (
     query TEXT NOT NULL
 );
 CREATE INDEX ix_skd_query_object ON skd_query(object_id, ord);
+CREATE TABLE skd_schema (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    object_id INTEGER NOT NULL UNIQUE REFERENCES meta_object(id) ON DELETE CASCADE,
+    xml TEXT NOT NULL,
+    sha256 TEXT NOT NULL
+);
 CREATE TABLE xdto_import (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     object_id INTEGER NOT NULL REFERENCES meta_object(id) ON DELETE CASCADE,
@@ -1639,6 +1647,8 @@ INSERT_SQL = {
         ' VALUES (?, ?, ?, ?, ?, ?)',
     'skd_query':
         'INSERT INTO skd_query (object_id, ord, query) VALUES (?, ?, ?)',
+    'skd_schema':
+        'INSERT INTO skd_schema (object_id, xml, sha256) VALUES (?, ?, ?)',
     'role_right':
         'INSERT INTO role_right (role_id, target_uuid, target_object_id,'
         ' target_attr_id, target_tabular_id, target_subobject_id,'
@@ -1949,6 +1959,11 @@ def _extract_skd_queries(path):
         raw = _vbytes(path)
     except (OSError, KeyError):
         return None
+    return _extract_skd_queries_raw(raw)
+
+
+def _extract_skd_queries_raw(raw):
+    """Тексты запросов СКД из байтов макета (общий код cf и dump)."""
     if b'<?xml' not in raw or b'<query' not in raw:
         return None
     text = raw[raw.find(b'<?xml'):].decode('utf-8', errors='replace')
@@ -1956,6 +1971,67 @@ def _extract_skd_queries(path):
                for m in RE_SKD_QUERY.findall(text)]
     queries = [q for q in queries if q]
     return queries or None
+
+
+# Канонический открывающий тег схемы СКД с декларациями пространств имён —
+# таким его ожидает skd-1c-builder (Schema). В cf схема лежит внутри обёртки
+# <SchemaFile> как <dataCompositionSchema> (строчная) без этих деклараций,
+# поэтому при извлечении cf-схема оборачивается в этот тег. Константа своя
+# (stdlib-only), а не из skd_builder — сборщик не зависит от внешнего пакета.
+_SKD_CANON_ROOT = (
+    '<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema"'
+    ' xmlns:dcscom="http://v8.1c.ru/8.1/data-composition-system/common"'
+    ' xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core"'
+    ' xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"'
+    ' xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui"'
+    ' xmlns:xs="http://www.w3.org/2001/XMLSchema"'
+    ' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">')
+_RE_SKD_INNER = re.compile(r'<dataCompositionSchema\b[^>]*>(.*?)</dataCompositionSchema>', re.S)
+
+
+def _extract_skd_schema(raw):
+    """Полный XML схемы СКД (DataCompositionSchema) из байтов макета или None.
+
+    Ревизия 18: схема хранится целиком, чтобы читаться из базы без папки
+    выгрузки. Два источника:
+    - выгрузка: корень <DataCompositionSchema> — берётся как есть;
+    - cf: обёртка <SchemaFile> с <dataCompositionSchema> (строчная) внутри и
+      бинарным заголовком — извлекается первая непустая внутренняя схема и
+      оборачивается в канонический тег с декларациями пространств имён.
+    BOM и бинарный заголовок отсекаются, переводы строк нормализуются (CRLF→LF).
+    Представление cf и dump различается (как header_json) — паритет сравнивает
+    покрытие объектов, а не байты XML.
+    """
+    if b'<DataCompositionSchema' in raw:
+        start = raw.find(b'<?xml')
+        if start < 0:
+            start = raw.find(b'<DataCompositionSchema')
+        end = raw.rfind(b'</DataCompositionSchema>')
+        if end < start:
+            return None
+        text = raw[start:end + len(b'</DataCompositionSchema>')] \
+            .decode('utf-8', errors='replace')
+        return text.replace('\r\n', '\n').replace('\r', '\n')
+    if b'<dataCompositionSchema' in raw:
+        start = raw.find(b'<?xml')
+        text = raw[start if start >= 0 else 0:].decode('utf-8', errors='replace')
+        m = _RE_SKD_INNER.search(text)
+        if not m:
+            return None
+        return (_SKD_CANON_ROOT + m.group(1) + '</DataCompositionSchema>') \
+            .replace('\r\n', '\n').replace('\r', '\n')
+    return None
+
+
+def _insert_skd_schema(conn, object_id, raw, stats):
+    """Пишет полный XML схемы СКД (ревизия 18); True, если схема записана."""
+    xml = _extract_skd_schema(raw)
+    if xml is None:
+        return False
+    sha = hashlib.sha256(xml.encode('utf-8')).hexdigest()
+    conn.execute(INSERT_SQL['skd_schema'], (object_id, xml, sha))
+    stats['skd_schema'] = stats.get('skd_schema', 0) + 1
+    return True
 
 
 def _insert_xdto_props(conn, object_id, type_id, props, stats):
@@ -2813,14 +2889,16 @@ def _write_db_impl(dump_dir, db_path, *, source_file=None, source_sha256=None,
                 if object_id and ext == 'mxl':
                     mxl.insert_document(conn, object_id, data if data is not None else _vbytes(full), stats)
                 if object_id and ext == 'bin':
-                    skd = _extract_skd_queries(full)
+                    raw = _vbytes(full)
+                    skd = _extract_skd_queries_raw(raw)
                     if skd:
                         for ord_no, query in enumerate(skd):
                             skd_params.append((object_id, ord_no, query))
                         stats['skd'] += len(skd)
+                    # полный XML схемы СКД (ревизия 18) — читается из базы без выгрузки
+                    _insert_skd_schema(conn, object_id, raw, stats)
                     # содержимое пакета XDTO — тоже XML в .bin, но другой разметки
-                    package = xdto.parse_package(
-                        full, raw=_vbytes(full) if _VIRTUAL.get() is not None else None)
+                    package = xdto.parse_package(full, raw=raw)
                     if package:
                         _insert_xdto(conn, object_id, package, stats)
                 file_params.append((source_id, object_id, rel_file, ext or 'bin', size, data))
