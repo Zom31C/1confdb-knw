@@ -60,6 +60,24 @@ def _update(tree, db, **kw):
         str(tree), db, source_file='Тест.cf', source_sha256='bbb', **kw)
 
 
+def test_update_reinstalls_skd_schema(built):
+    """cf-инкремент переустанавливает полный XML схемы СКД (ревизия 18)."""
+    tree, db = built
+    conn = _conn(db)
+    assert conn.execute('SELECT COUNT(*) FROM skd_schema').fetchone()[0] == 1
+    conn.execute("UPDATE cf_granule SET sha256='stale'")   # форсируем переустановку
+    conn.commit()
+    conn.close()
+    _update(tree, db)
+    conn = _conn(db)
+    try:
+        assert conn.execute('SELECT COUNT(*) FROM skd_schema').fetchone()[0] == 1
+        xml = conn.execute('SELECT xml FROM skd_schema').fetchone()[0]
+        assert '<DataCompositionSchema' in xml
+    finally:
+        conn.close()
+
+
 def test_full_build_populates_cf_granule(built):
     tree, db = built
     conn = _conn(db)

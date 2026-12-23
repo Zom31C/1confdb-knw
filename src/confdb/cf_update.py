@@ -205,13 +205,15 @@ def _write_changed_files(conn, dirs, rel_by_dir, objects, infos, path_id,
             if obj_id and ext == 'mxl':
                 W.mxl.insert_document(conn, obj_id, data if data is not None else W._vbytes(full), stats)
             if obj_id and ext == 'bin':
-                skd = W._extract_skd_queries(full)
+                raw = W._vbytes(full)
+                skd = W._extract_skd_queries_raw(raw)
                 if skd:
                     conn.executemany(W.INSERT_SQL['skd_query'],
                                      [(obj_id, o, q) for o, q in enumerate(skd)])
                     stats['skd'] = stats.get('skd', 0) + len(skd)
-                package = xdto.parse_package(
-                    full, raw=W._vbytes(full) if W._VIRTUAL.get() is not None else None)
+                # полный XML схемы СКД (ревизия 18) — как в полной сборке
+                W._insert_skd_schema(conn, obj_id, raw, stats)
+                package = xdto.parse_package(full, raw=raw)
                 if package:
                     W._insert_xdto(conn, obj_id, package, stats)
             conn.execute(W.INSERT_SQL['file'],
